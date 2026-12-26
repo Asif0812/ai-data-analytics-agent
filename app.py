@@ -1,6 +1,7 @@
 import re
 import sqlite3
 import tempfile
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -18,22 +19,8 @@ st.set_page_config(
 )
 
 DB_PATH = Path("data/analytics.db")
-import urllib.request
-
 RELEASE_DB_URL = "https://github.com/Asif0812/ai-data-analytics-agent/releases/download/v1.0-data/analytics.db"
 TMP_DB_PATH = Path(tempfile.gettempdir()) / "analytics.db"
-
-def ensure_default_db() -> Path:
-    if DB_PATH.exists():
-        return DB_PATH
-    if TMP_DB_PATH.exists() and TMP_DB_PATH.stat().st_size > 0:
-        return TMP_DB_PATH
-    if RELEASE_DB_URL:
-        TMP_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(RELEASE_DB_URL, TMP_DB_PATH)
-        return TMP_DB_PATH
-    return DB_PATH
-
 CHART_BG = "#0F172A"
 
 DATACO_REQUIRED_COLS = {
@@ -48,12 +35,38 @@ DATACO_REQUIRED_COLS = {
 }
 
 
+def ensure_default_db() -> Path:
+    if DB_PATH.exists() and DB_PATH.stat().st_size > 0:
+        return DB_PATH
+    if TMP_DB_PATH.exists() and TMP_DB_PATH.stat().st_size > 0:
+        return TMP_DB_PATH
+    if RELEASE_DB_URL:
+        try:
+            TMP_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            req = urllib.request.Request(RELEASE_DB_URL, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(TMP_DB_PATH, "wb") as out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            if TMP_DB_PATH.exists() and TMP_DB_PATH.stat().st_size > 0:
+                return TMP_DB_PATH
+        except Exception as exc:
+            st.session_state["db_download_error"] = str(exc)
+            if TMP_DB_PATH.exists():
+                TMP_DB_PATH.unlink(missing_ok=True)
+    return DB_PATH
+
+
 @st.cache_data(ttl=600)
 def load_dashboard_data(db_path_str: str, table_name: str) -> pd.DataFrame:
     resolved = Path(db_path_str).resolve()
     conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
-    df = pd.read_sql_query(f'SELECT * FROM "{table_name}";', conn)
-    conn.close()
+    try:
+        df = pd.read_sql_query(f'SELECT * FROM "{table_name}";', conn)
+    finally:
+        conn.close()
 
     df.columns = [str(c).strip() for c in df.columns]
     if "order_date_(dateorders)" in df.columns:
@@ -72,6 +85,34 @@ def style_chart(fig, showlegend: bool | None = None):
     if showlegend is not None:
         fig.update_layout(showlegend=showlegend)
     return fig
+
+
+def plot_clickable(fig, key_name: str, showlegend: bool | None = None):
+    styled = style_chart(fig, showlegend=showlegend)
+    try:
+        return st.plotly_chart(styled, use_container_width=True, on_select="rerun", key=key_name)
+    except TypeError:
+        st.plotly_chart(styled, use_container_width=True, key=key_name)
+        return None
+
+
+def extract_selected_point(event) -> str | None:
+    if not event:
+        return None
+    selection = getattr(event, "selection", None)
+    if selection is None and isinstance(event, dict):
+        selection = event.get("selection")
+    if not isinstance(selection, dict):
+        return None
+    points = selection.get("points") or []
+    if not points:
+        return None
+    pt = points[0]
+    for k in ("label", "x", "y"):
+        val = pt.get(k)
+        if val not in (None, ""):
+            return str(val)
+    return None
 
 
 def render_ai_chart(df: pd.DataFrame, chart_type: str):
@@ -132,6 +173,25 @@ pre{{white-space:pre-wrap;background:#1E293B;padding:20px;border-radius:10px}}
 <script>window.print();</script></body></html>"""
 
 
+def sanitize_table_name(filename: str) -> str:
+    stem = Path(filename).stem.lower()
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", stem).strip("_")
+    return cleaned or "uploaded_dataset"
+
+
+def save_csv_to_sqlite(uploaded_file) -> tuple[str, str]:
+    df_csv = pd.read_csv(uploaded_file)
+    df_csv.columns = [str(c).strip().lower().replace(" ", "_") for c in df_csv.columns]
+    table_name = sanitize_table_name(uploaded_file.name)
+    out_path = Path(tempfile.gettempdir()) / f"custom_{table_name}.db"
+    conn = sqlite3.connect(out_path)
+    try:
+        df_csv.to_sql(table_name, conn, if_exists="replace", index=False)
+    finally:
+        conn.close()
+    return str(out_path), table_name
+
+
 # --- Session Defaults ---
 st.session_state.setdefault("messages", [])
 st.session_state.setdefault("pending_question", "")
@@ -139,11 +199,12 @@ st.session_state.setdefault("cross_filter", None)
 st.session_state.setdefault("custom_db", None)
 st.session_state.setdefault("custom_table", None)
 st.session_state.setdefault("custom_filename", None)
+st.session_state.setdefault("db_download_error", None)
 
 active_db = st.session_state["custom_db"] or str(ensure_default_db())
 active_table = st.session_state["custom_table"] or "shipments"
 is_custom_dataset = bool(st.session_state["custom_db"])
-db_exists = is_custom_dataset or Path(active_db).exists()
+db_exists = is_custom_dataset or (Path(active_db).exists() and Path(active_db).stat().st_size > 0)
 
 # --- Sidebar ---
 with st.sidebar:
@@ -156,7 +217,7 @@ with st.sidebar:
     st.divider()
     if is_custom_dataset:
         st.success(f"Active CSV: {st.session_state['custom_filename']}")
-    elif Path(active_db).exists():
+    elif db_exists:
         st.caption("Active Dataset: DataCo Supply Chain")
     else:
         st.warning("Default DB missing (Upload CSV to start)")
@@ -167,10 +228,13 @@ with st.sidebar:
 if page == "Home":
     if not db_exists:
         st.title("Supply Chain AI Analytics")
-        st.warning(
-            "Default `data/analytics.db` is not in the GitHub repo (ignored by `.gitignore`). "
+        msg = (
+            "Default `data/analytics.db` is not available in this environment. "
             "Open **Upload CSV** from the sidebar to load a CSV file, then use **Dashboard** and **AI SQL Agent**."
         )
+        if st.session_state.get("db_download_error"):
+            msg += f"\n\nRelease download error: `{st.session_state['db_download_error']}`"
+        st.warning(msg)
         st.caption("Built by Asif Raza")
     else:
         df_home = load_dashboard_data(active_db, active_table)
@@ -208,69 +272,253 @@ elif page == "Dashboard":
 
     has_dataco_schema = DATACO_REQUIRED_COLS.issubset(set(df.columns))
 
-    if has_dataco_schema:
-        with st.expander("Slicers & Filters", expanded=True):
-            s1, s2, s3, s4 = st.columns(4)
-            markets = sorted(df["market"].dropna().unique().tolist())
-            modes = sorted(df["shipping_mode"].dropna().unique().tolist())
-            statuses = sorted(df["order_status"].dropna().unique().tolist())
-            segments = sorted(df["customer_segment"].dropna().unique().tolist())
+    try:
+        if has_dataco_schema:
+            with st.expander("Slicers & Filters", expanded=True):
+                s1, s2, s3, s4 = st.columns(4)
+                markets = sorted(df["market"].dropna().unique().tolist())
+                modes = sorted(df["shipping_mode"].dropna().unique().tolist())
+                statuses = sorted(df["order_status"].dropna().unique().tolist())
+                segments = sorted(df["customer_segment"].dropna().unique().tolist())
 
-            sel_market = s1.multiselect("Market", markets, default=markets, key="sl_market")
-            sel_mode = s2.multiselect("Shipping Mode", modes, default=modes, key="sl_mode")
-            sel_status = s3.multiselect("Order Status", statuses, default=statuses, key="sl_status")
-            sel_segment = s4.multiselect("Customer Segment", segments, default=segments, key="sl_seg")
+                sel_market = s1.multiselect("Market", markets, default=markets, key="sl_market")
+                sel_mode = s2.multiselect("Shipping Mode", modes, default=modes, key="sl_mode")
+                sel_status = s3.multiselect("Order Status", statuses, default=statuses, key="sl_status")
+                sel_segment = s4.multiselect("Customer Segment", segments, default=segments, key="sl_seg")
 
-            valid_dates = df["order_date"].dropna()
-            d1, d2 = st.columns([3, 1])
-            if not valid_dates.empty:
-                min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
-                date_range = d1.date_input("Order Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
-            else:
-                date_range = None
-            if d2.button("Reset All Filters", use_container_width=True):
-                st.session_state["cross_filter"] = None
-                st.rerun()
-
-        fdf = df[
-            df["market"].isin(sel_market)
-            & df["shipping_mode"].isin(sel_mode)
-            & df["order_status"].isin(sel_status)
-            & df["customer_segment"].isin(sel_segment)
-        ]
-        if date_range and isinstance(date_range, (list, tuple)) and len(date_range) == 2:
-            start_dt, end_dt = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
-            fdf = fdf[(fdf["order_date"] >= start_dt) & (fdf["order_date"] <= end_dt)]
-
-        cf = st.session_state.get("cross_filter")
-        if cf:
-            col_name, col_val = cf
-            if col_name in fdf.columns:
-                fdf = fdf[fdf[col_name] == col_val]
-                b1, b2 = st.columns([5, 1])
-                b1.info(f"Cross-filtered by **{col_name} = {col_val}**")
-                if b2.button("Clear Click", use_container_width=True):
+                valid_dates = df["order_date"].dropna() if "order_date" in df.columns else pd.Series(dtype="datetime64[ns]")
+                d1, d2 = st.columns([3, 1])
+                if not valid_dates.empty:
+                    min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
+                    date_range = d1.date_input("Order Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
+                else:
+                    date_range = None
+                if d2.button("Reset All Filters", use_container_width=True):
                     st.session_state["cross_filter"] = None
                     st.rerun()
 
-        if fdf.empty:
-            st.warning("No records match the active slicers/cross-filter.")
-            st.stop()
+            fdf = df[
+                df["market"].isin(sel_market)
+                & df["shipping_mode"].isin(sel_mode)
+                & df["order_status"].isin(sel_status)
+                & df["customer_segment"].isin(sel_segment)
+            ].copy()
 
-        total_sales = float(fdf["sales"].sum())
-        total_profit = float(fdf["order_profit_per_order"].sum())
-        margin = (total_profit / total_sales * 100) if total_sales else 0.0
-        late_rate = float(fdf["late_delivery_risk"].mean() * 100)
+            if date_range and isinstance(date_range, (list, tuple)) and len(date_range) == 2 and "order_date" in fdf.columns:
+                start_dt, end_dt = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
+                fdf = fdf[(fdf["order_date"] >= start_dt) & (fdf["order_date"] <= end_dt)]
 
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Total Sales", f"USD {total_sales / 1e6:,.2f}M")
-        k2.metric("Total Profit", f"USD {total_profit / 1e6:,.2f}M")
-        k3.metric("Profit Margin", f"{margin:,.1f}%")
-        k4.metric("Late Delivery Rate", f"{late_rate:,.1f}%")
-        k5.metric("Records", f"{len(fdf):,}")
+            cf = st.session_state.get("cross_filter")
+            if cf:
+                col_name, col_val = cf
+                if col_name in fdf.columns:
+                    fdf = fdf[fdf[col_name].astype(str) == str(col_val)]
+                    b1, b2 = st.columns([5, 1])
+                    b1.info(f"Cross-filtered by **{col_name} = {col_val}**")
+                    if b2.button("Clear Click", use_container_width=True):
+                        st.session_state["cross_filter"] = None
+                        st.rerun()
 
-        mkt_summary = fdf.groupby("market", as_index=False).agg(
-            sales=("sales", "sum"),
-            profit=("order_profit_per_order", "sum"),
-            late_pct=("late_delivery_risk", lambda s: s.mean() * 100),
-        )
+            if fdf.empty:
+                st.warning("No records match the active slicers/cross-filter.")
+                st.stop()
+
+            total_sales = float(fdf["sales"].sum())
+            total_profit = float(fdf["order_profit_per_order"].sum())
+            margin = (total_profit / total_sales * 100) if total_sales else 0.0
+            late_rate = float(fdf["late_delivery_risk"].mean() * 100)
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Total Sales", f"USD {total_sales / 1e6:,.2f}M")
+            k2.metric("Total Profit", f"USD {total_profit / 1e6:,.2f}M")
+            k3.metric("Profit Margin", f"{margin:,.1f}%")
+            k4.metric("Late Delivery Rate", f"{late_rate:,.1f}%")
+            k5.metric("Records", f"{len(fdf):,}")
+
+            mkt_summary = fdf.groupby("market", as_index=False).agg(
+                sales=("sales", "sum"),
+                profit=("order_profit_per_order", "sum"),
+                late_pct=("late_delivery_risk", lambda s: float(s.mean() * 100)),
+            )
+
+            alerts = [
+                f"{row['market']}: Late {row['late_pct']:.1f}% (>55%)"
+                for _, row in mkt_summary.iterrows()
+                if row["late_pct"] > 55.0
+            ]
+            if alerts:
+                st.warning("Anomaly Alerts: " + " | ".join(alerts))
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader("Monthly Sales Trend")
+                if "month" in fdf.columns:
+                    monthly = (
+                        fdf[fdf["month"] != "NaT"]
+                        .groupby("month", as_index=False)["sales"]
+                        .sum()
+                        .sort_values("month")
+                    )
+                    fig_trend = px.line(monthly, x="month", y="sales", markers=True, template="plotly_dark")
+                    plot_clickable(fig_trend, "trend_chart")
+
+            with c2:
+                st.subheader("Late Delivery Rate (%) — Click Bar to Cross-Filter")
+                mode_late = (
+                    fdf.groupby("shipping_mode", as_index=False)["late_delivery_risk"]
+                    .mean()
+                    .assign(late_delivery_pct=lambda d: d["late_delivery_risk"] * 100)
+                    .sort_values("late_delivery_pct", ascending=False)
+                )
+                fig_late = px.bar(
+                    mode_late,
+                    x="shipping_mode",
+                    y="late_delivery_pct",
+                    color="shipping_mode",
+                    template="plotly_dark",
+                )
+                ev_late = plot_clickable(fig_late, "late_chart", showlegend=False)
+                picked_mode = extract_selected_point(ev_late)
+                if picked_mode and st.session_state.get("cross_filter") != ("shipping_mode", picked_mode):
+                    st.session_state["cross_filter"] = ("shipping_mode", picked_mode)
+                    st.rerun()
+
+            c3, c4 = st.columns(2)
+            with c3:
+                st.subheader("Profit by Market — Click Bar to Cross-Filter")
+                mkt_bar = mkt_summary.sort_values("profit", ascending=True)
+                fig_mkt = px.bar(mkt_bar, x="profit", y="market", orientation="h", template="plotly_dark")
+                ev_mkt = plot_clickable(fig_mkt, "mkt_chart", showlegend=False)
+                picked_mkt = extract_selected_point(ev_mkt)
+                if picked_mkt and st.session_state.get("cross_filter") != ("market", picked_mkt):
+                    st.session_state["cross_filter"] = ("market", picked_mkt)
+                    st.rerun()
+
+            with c4:
+                st.subheader("Sales vs Profit by Customer Segment")
+                seg_df = (
+                    fdf.groupby("customer_segment", as_index=False)
+                    .agg(sales=("sales", "sum"), profit=("order_profit_per_order", "sum"))
+                    .melt(id_vars="customer_segment", value_vars=["sales", "profit"], var_name="variable", value_name="value")
+                )
+                fig_seg = px.bar(seg_df, x="customer_segment", y="value", color="variable", barmode="group", template="plotly_dark")
+                plot_clickable(fig_seg, "seg_chart", showlegend=True)
+
+            summary_lines = [
+                f"- Total Sales: USD {total_sales / 1e6:,.2f}M",
+                f"- Total Profit: USD {total_profit / 1e6:,.2f}M",
+                f"- Profit Margin: {margin:,.1f}%",
+                f"- Late Delivery Rate: {late_rate:,.1f}%",
+                f"- Records: {len(fdf):,}",
+            ]
+            report_md = build_executive_report(summary_lines, alerts, st.session_state["messages"])
+            e1, e2 = st.columns(2)
+            e1.download_button(
+                "Export Executive Report (Markdown)",
+                data=report_md,
+                file_name="executive_report.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+            e2.download_button(
+                "Export Printable Report (HTML / Save as PDF)",
+                data=build_printable_html(report_md),
+                file_name="executive_report.html",
+                mime="text/html",
+                use_container_width=True,
+            )
+        else:
+            st.info("Custom schema detected — showing generic overview charts.")
+            num_cols = df.select_dtypes(include="number").columns.tolist()
+            cat_cols = [c for c in df.columns if c not in num_cols]
+            if cat_cols and num_cols:
+                fig_gen = px.bar(df.head(20), x=cat_cols[0], y=num_cols[0], template="plotly_dark")
+                st.plotly_chart(style_chart(fig_gen), use_container_width=True)
+            st.dataframe(df.head(100), use_container_width=True)
+    except Exception as exc:
+        st.error(f"Dashboard render error: {exc}")
+        st.exception(exc)
+
+# --- PAGE 3: AI SQL AGENT ---
+elif page == "AI SQL Agent":
+    st.title("AI SQL Agent")
+    if not db_exists:
+        st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
+        st.stop()
+
+    try:
+        for msg in st.session_state["messages"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("sql"):
+                    st.code(msg["sql"], language="sql")
+                if msg.get("df") is not None and not msg["df"].empty:
+                    st.dataframe(msg["df"], use_container_width=True)
+                    render_ai_chart(msg["df"], msg.get("chart_type", "none"))
+
+        prompt = st.chat_input("Ask a question about your dataset (read-only SQL)")
+        if prompt:
+            if not api_key:
+                st.warning("Sidebar mein **Gemini API Key** daalo pehle.")
+            else:
+                st.session_state["messages"].append({"role": "user", "content": prompt})
+                with st.chat_message("user"):
+                    st.markdown(prompt)
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Generating & executing SQL..."):
+                        result = run_agent(
+                            question=prompt,
+                            db_path=active_db,
+                            table_name=active_table,
+                            api_key=api_key,
+                        )
+                        sql = result.get("sql", "")
+                        answer = result.get("answer", "Done.")
+                        chart_type = result.get("chart_type", "none")
+                        res_df = pd.DataFrame()
+                        if sql:
+                            res_df = execute_safe_sql(active_db, sql)
+
+                        st.markdown(answer)
+                        if sql:
+                            st.code(sql, language="sql")
+                        if not res_df.empty:
+                            st.dataframe(res_df, use_container_width=True)
+                            render_ai_chart(res_df, chart_type)
+
+                        st.session_state["messages"].append(
+                            {
+                                "role": "assistant",
+                                "content": answer,
+                                "sql": sql,
+                                "df": res_df,
+                                "chart_type": chart_type,
+                            }
+                        )
+    except Exception as exc:
+        st.error(f"AI SQL Agent error: {exc}")
+        st.exception(exc)
+
+# --- PAGE 4: UPLOAD CSV ---
+elif page == "Upload CSV":
+    st.title("Upload CSV")
+    try:
+        uploaded = st.file_uploader("Upload a CSV file to override the default dataset", type=["csv"])
+        if uploaded is not None:
+            db_out, tbl_name = save_csv_to_sqlite(uploaded)
+            st.session_state["custom_db"] = db_out
+            st.session_state["custom_table"] = tbl_name
+            st.session_state["custom_filename"] = uploaded.name
+            st.session_state["cross_filter"] = None
+            st.success(f"Loaded `{uploaded.name}` into table `{tbl_name}`. Switch to **Home**, **Dashboard**, or **AI SQL Agent**.")
+
+        if st.session_state.get("custom_db") and st.button("Reset to Default DataCo DB"):
+            st.session_state["custom_db"] = None
+            st.session_state["custom_table"] = None
+            st.session_state["custom_filename"] = None
+            st.session_state["cross_filter"] = None
+            st.rerun()
+    except Exception as exc:
+        st.error(f"Upload CSV error: {exc}")
+        st.exception(exc)
