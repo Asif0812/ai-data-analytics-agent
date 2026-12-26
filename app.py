@@ -34,6 +34,11 @@ DATACO_REQUIRED_COLS = {
     "order_date_(dateorders)",
 }
 
+FORBIDDEN_SQL_RE = re.compile(
+    r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|replace|truncate)\b",
+    re.IGNORECASE,
+)
+
 
 def ensure_default_db() -> Path:
     if DB_PATH.exists() and DB_PATH.stat().st_size > 0:
@@ -115,6 +120,29 @@ def extract_selected_point(event) -> str | None:
     return None
 
 
+def is_safe_readonly_sql(sql: str) -> bool:
+    cleaned = sql.strip().rstrip(";").strip()
+    if not cleaned or ";" in cleaned:
+        return False
+    if not re.match(r"^(select|with)\b", cleaned, re.IGNORECASE):
+        return False
+    return FORBIDDEN_SQL_RE.search(cleaned) is None
+
+
+def execute_readonly_sqlite(db_path: str, sql: str) -> tuple[pd.DataFrame, str | None]:
+    if not is_safe_readonly_sql(sql):
+        return pd.DataFrame(), "Blocked: Only read-only SELECT/WITH queries are allowed."
+    resolved = Path(db_path).resolve()
+    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    try:
+        df = pd.read_sql_query(sql.strip().rstrip(";"), conn)
+        return df, None
+    except Exception as exc:
+        return pd.DataFrame(), f"SQLite read-only execution error: {exc}"
+    finally:
+        conn.close()
+
+
 def normalize_sql_result(result) -> tuple[pd.DataFrame, str | None]:
     if isinstance(result, pd.DataFrame):
         return result, None
@@ -152,41 +180,59 @@ def normalize_sql_result(result) -> tuple[pd.DataFrame, str | None]:
     return pd.DataFrame(), f"Unexpected SQL return type: {type(result).__name__}"
 
 
-def render_question_dashboard(df: pd.DataFrame, chart_type: str, key_prefix: str = "q"):
+def run_query_for_dashboard(db_path: str, sql: str) -> tuple[pd.DataFrame, str | None]:
+    df, err = normalize_sql_result(execute_safe_sql(db_path, sql))
+    if df.empty and err and "only select" in err.lower() and is_safe_readonly_sql(sql):
+        fallback_df, fallback_err = execute_readonly_sqlite(db_path, sql)
+        if not fallback_df.empty:
+            return fallback_df, None
+        return fallback_df, fallback_err or err
+    return df, err
+
+
+def render_question_dashboard(df: pd.DataFrame, chart_type: str, question: str = "", key_prefix: str = "q"):
     if df is None or df.empty:
         return
 
     num_cols = df.select_dtypes(include="number").columns.tolist()
     cat_cols = [c for c in df.columns if c not in num_cols]
 
-    # Top KPI strip derived from query result
+    st.markdown("#### Auto-Generated Question Dashboard")
+
+    # KPI Row
+    kpi_cols = st.columns(4)
+    kpi_cols[0].metric("Rows", f"{len(df):,}")
     if num_cols:
-        kpi_cols = st.columns(min(4, len(num_cols) + 1))
-        kpi_cols[0].metric("Rows Returned", f"{len(df):,}")
-        for idx, col in enumerate(num_cols[:3], start=1):
-            kpi_cols[idx].metric(f"Total {col}", f"{float(df[col].sum()):,.2f}")
+        primary_col = num_cols[0]
+        kpi_cols[1].metric(f"Total {primary_col}", f"{float(df[primary_col].sum()):,.2f}")
+        kpi_cols[2].metric(f"Avg {primary_col}", f"{float(df[primary_col].mean()):,.2f}")
+        if cat_cols:
+            top_row = df.sort_values(primary_col, ascending=False).iloc[0]
+            kpi_cols[3].metric(f"Top {cat_cols[0]}", str(top_row[cat_cols[0]]))
+        else:
+            kpi_cols[3].metric(f"Max {primary_col}", f"{float(df[primary_col].max()):,.2f}")
 
     if not num_cols:
         st.dataframe(df, use_container_width=True)
         return
 
-    # Dynamic multi-chart mini-dashboard based on the question's result
-    left, right = st.columns(2)
-    with left:
+    # Row 1: Primary Visual + Comparison/Share Visual
+    c1, c2 = st.columns(2)
+    with c1:
         if chart_type == "line" and len(df.columns) >= 2:
-            fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark")
+            fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark", title=f"{num_cols[0]} Trend")
         elif chart_type == "pie" and cat_cols:
-            fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark")
+            fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark", title=f"{num_cols[0]} Share")
         elif chart_type == "scatter" and len(num_cols) >= 2:
             hover_col = cat_cols[0] if cat_cols else None
-            fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark")
+            fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark", title="Metric Correlation")
         elif cat_cols:
-            fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], template="plotly_dark")
+            fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], color=cat_cols[0], template="plotly_dark", title=f"{num_cols[0]} by {cat_cols[0]}")
         else:
-            fig = px.bar(df.head(15), y=num_cols[0], template="plotly_dark")
-        st.plotly_chart(style_chart(fig), use_container_width=True, key=f"{key_prefix}_primary")
+            fig = px.bar(df.head(15), y=num_cols[0], template="plotly_dark", title=num_cols[0])
+        st.plotly_chart(style_chart(fig, showlegend=False), use_container_width=True, key=f"{key_prefix}_c1")
 
-    with right:
+    with c2:
         if len(num_cols) >= 2 and cat_cols:
             melted = df.head(15).melt(
                 id_vars=cat_cols[0],
@@ -194,15 +240,41 @@ def render_question_dashboard(df: pd.DataFrame, chart_type: str, key_prefix: str
                 var_name="metric",
                 value_name="value",
             )
-            fig2 = px.bar(melted, x=cat_cols[0], y="value", color="metric", barmode="group", template="plotly_dark")
-            st.plotly_chart(style_chart(fig2), use_container_width=True, key=f"{key_prefix}_compare")
+            fig2 = px.bar(melted, x=cat_cols[0], y="value", color="metric", barmode="group", template="plotly_dark", title="Multi-Metric Comparison")
+            st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         elif cat_cols:
-            fig2 = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark")
-            st.plotly_chart(style_chart(fig2), use_container_width=True, key=f"{key_prefix}_share")
+            fig2 = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], hole=0.45, template="plotly_dark", title="Contribution Breakdown")
+            st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         else:
-            st.dataframe(df, use_container_width=True, key=f"{key_prefix}_table_fallback")
+            st.dataframe(df, use_container_width=True, key=f"{key_prefix}_c2_tbl")
 
-    st.dataframe(df, use_container_width=True, key=f"{key_prefix}_table")
+    # Row 2: Profit Margin % chart if Sales & Profit are present
+    sales_col = next((c for c in num_cols if "sales" in c.lower()), None)
+    profit_col = next((c for c in num_cols if "profit" in c.lower()), None)
+    if sales_col and profit_col and cat_cols:
+        mdf = df.copy()
+        mdf["profit_margin_pct"] = mdf.apply(
+            lambda r: (float(r[profit_col]) / float(r[sales_col]) * 100) if float(r[sales_col]) else 0.0,
+            axis=1,
+        )
+        fig_m = px.bar(
+            mdf.sort_values("profit_margin_pct", ascending=True),
+            x="profit_margin_pct",
+            y=cat_cols[0],
+            orientation="h",
+            template="plotly_dark",
+            title="Profit Margin (%) by Segment",
+        )
+        st.plotly_chart(style_chart(fig_m, showlegend=False), use_container_width=True, key=f"{key_prefix}_margin")
+
+    st.dataframe(df, use_container_width=True, key=f"{key_prefix}_tbl")
+    st.download_button(
+        "Download Question Data (CSV)",
+        data=df.to_csv(index=False).encode("utf-8"),
+        file_name="question_dashboard_data.csv",
+        mime="text/csv",
+        key=f"{key_prefix}_csv",
+    )
 
 
 def build_executive_report(summary_lines: list[str], alerts: list[str], messages: list[dict]) -> str:
@@ -508,7 +580,7 @@ elif page == "Dashboard":
 
 # --- PAGE 3: AI SQL AGENT ---
 elif page == "AI SQL Agent":
-    st.title("AI SQL Agent — Question Dashboard")
+    st.title("AI SQL Agent — Dynamic Question Dashboard")
     if not db_exists:
         st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
         st.stop()
@@ -522,7 +594,12 @@ elif page == "AI SQL Agent":
                 if msg.get("sql"):
                     st.code(msg["sql"], language="sql")
                 if msg.get("df") is not None and not msg["df"].empty:
-                    render_question_dashboard(msg["df"], msg.get("chart_type", "none"), key_prefix=f"hist_{idx}")
+                    render_question_dashboard(
+                        msg["df"],
+                        msg.get("chart_type", "none"),
+                        question=msg.get("question", ""),
+                        key_prefix=f"hist_{idx}",
+                    )
 
         prompt = st.chat_input("Ask a question about your dataset (read-only SQL)")
         if prompt:
@@ -547,7 +624,7 @@ elif page == "AI SQL Agent":
                         res_df = pd.DataFrame()
                         sql_err = None
                         if sql:
-                            res_df, sql_err = normalize_sql_result(execute_safe_sql(active_db, sql))
+                            res_df, sql_err = run_query_for_dashboard(active_db, sql)
 
                         st.markdown(answer)
                         if sql_err:
@@ -555,11 +632,17 @@ elif page == "AI SQL Agent":
                         if sql:
                             st.code(sql, language="sql")
                         if not res_df.empty:
-                            render_question_dashboard(res_df, chart_type, key_prefix=f"live_{len(st.session_state['messages'])}")
+                            render_question_dashboard(
+                                res_df,
+                                chart_type,
+                                question=prompt,
+                                key_prefix=f"live_{len(st.session_state['messages'])}",
+                            )
 
                         st.session_state["messages"].append(
                             {
                                 "role": "assistant",
+                                "question": prompt,
                                 "content": answer,
                                 "sql": sql,
                                 "sql_err": sql_err,
