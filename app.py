@@ -152,27 +152,57 @@ def normalize_sql_result(result) -> tuple[pd.DataFrame, str | None]:
     return pd.DataFrame(), f"Unexpected SQL return type: {type(result).__name__}"
 
 
-def render_ai_chart(df: pd.DataFrame, chart_type: str):
-    if df is None or df.empty or chart_type == "none":
+def render_question_dashboard(df: pd.DataFrame, chart_type: str, key_prefix: str = "q"):
+    if df is None or df.empty:
         return
+
     num_cols = df.select_dtypes(include="number").columns.tolist()
     cat_cols = [c for c in df.columns if c not in num_cols]
+
+    # Top KPI strip derived from query result
+    if num_cols:
+        kpi_cols = st.columns(min(4, len(num_cols) + 1))
+        kpi_cols[0].metric("Rows Returned", f"{len(df):,}")
+        for idx, col in enumerate(num_cols[:3], start=1):
+            kpi_cols[idx].metric(f"Total {col}", f"{float(df[col].sum()):,.2f}")
+
     if not num_cols:
+        st.dataframe(df, use_container_width=True)
         return
 
-    if chart_type == "line" and len(df.columns) >= 2:
-        fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark")
-    elif chart_type == "pie" and cat_cols:
-        fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark")
-    elif chart_type == "scatter" and len(num_cols) >= 2:
-        hover_col = cat_cols[0] if cat_cols else None
-        fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark")
-    elif cat_cols:
-        fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], template="plotly_dark")
-    else:
-        return
+    # Dynamic multi-chart mini-dashboard based on the question's result
+    left, right = st.columns(2)
+    with left:
+        if chart_type == "line" and len(df.columns) >= 2:
+            fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark")
+        elif chart_type == "pie" and cat_cols:
+            fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark")
+        elif chart_type == "scatter" and len(num_cols) >= 2:
+            hover_col = cat_cols[0] if cat_cols else None
+            fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark")
+        elif cat_cols:
+            fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], template="plotly_dark")
+        else:
+            fig = px.bar(df.head(15), y=num_cols[0], template="plotly_dark")
+        st.plotly_chart(style_chart(fig), use_container_width=True, key=f"{key_prefix}_primary")
 
-    st.plotly_chart(style_chart(fig), use_container_width=True)
+    with right:
+        if len(num_cols) >= 2 and cat_cols:
+            melted = df.head(15).melt(
+                id_vars=cat_cols[0],
+                value_vars=num_cols[:2],
+                var_name="metric",
+                value_name="value",
+            )
+            fig2 = px.bar(melted, x=cat_cols[0], y="value", color="metric", barmode="group", template="plotly_dark")
+            st.plotly_chart(style_chart(fig2), use_container_width=True, key=f"{key_prefix}_compare")
+        elif cat_cols:
+            fig2 = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark")
+            st.plotly_chart(style_chart(fig2), use_container_width=True, key=f"{key_prefix}_share")
+        else:
+            st.dataframe(df, use_container_width=True, key=f"{key_prefix}_table_fallback")
+
+    st.dataframe(df, use_container_width=True, key=f"{key_prefix}_table")
 
 
 def build_executive_report(summary_lines: list[str], alerts: list[str], messages: list[dict]) -> str:
@@ -478,20 +508,21 @@ elif page == "Dashboard":
 
 # --- PAGE 3: AI SQL AGENT ---
 elif page == "AI SQL Agent":
-    st.title("AI SQL Agent")
+    st.title("AI SQL Agent — Question Dashboard")
     if not db_exists:
         st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
         st.stop()
 
     try:
-        for msg in st.session_state["messages"]:
+        for idx, msg in enumerate(st.session_state["messages"]):
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
+                if msg.get("sql_err"):
+                    st.error(f"SQL execution error: {msg['sql_err']}")
                 if msg.get("sql"):
                     st.code(msg["sql"], language="sql")
                 if msg.get("df") is not None and not msg["df"].empty:
-                    st.dataframe(msg["df"], use_container_width=True)
-                    render_ai_chart(msg["df"], msg.get("chart_type", "none"))
+                    render_question_dashboard(msg["df"], msg.get("chart_type", "none"), key_prefix=f"hist_{idx}")
 
         prompt = st.chat_input("Ask a question about your dataset (read-only SQL)")
         if prompt:
@@ -503,7 +534,7 @@ elif page == "AI SQL Agent":
                     st.markdown(prompt)
 
                 with st.chat_message("assistant"):
-                    with st.spinner("Generating & executing SQL..."):
+                    with st.spinner("Generating SQL & building question dashboard..."):
                         result = run_agent(
                             question=prompt,
                             db_path=active_db,
@@ -517,21 +548,21 @@ elif page == "AI SQL Agent":
                         sql_err = None
                         if sql:
                             res_df, sql_err = normalize_sql_result(execute_safe_sql(active_db, sql))
-                        if sql_err:
-                            st.warning(f"SQL warning: {sql_err}")
 
                         st.markdown(answer)
+                        if sql_err:
+                            st.error(f"SQL execution error: {sql_err}")
                         if sql:
                             st.code(sql, language="sql")
                         if not res_df.empty:
-                            st.dataframe(res_df, use_container_width=True)
-                            render_ai_chart(res_df, chart_type)
+                            render_question_dashboard(res_df, chart_type, key_prefix=f"live_{len(st.session_state['messages'])}")
 
                         st.session_state["messages"].append(
                             {
                                 "role": "assistant",
                                 "content": answer,
                                 "sql": sql,
+                                "sql_err": sql_err,
                                 "df": res_df,
                                 "chart_type": chart_type,
                             }
