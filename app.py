@@ -282,14 +282,41 @@ def render_question_dashboard(
     c1, c2 = st.columns(2)
     with c1:
         if chart_type == "line" and len(df.columns) >= 2:
-            fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark", title=f"{num_cols[0]} Trend")
+            fig = px.line(
+                df.head(60),
+                x=df.columns[0],
+                y=num_cols[0],
+                markers=True,
+                template="plotly_dark",
+                title=f"{num_cols[0]} Trend",
+            )
         elif chart_type == "pie" and cat_cols:
-            fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark", title=f"{num_cols[0]} Share")
+            fig = px.pie(
+                df.head(10),
+                names=cat_cols[0],
+                values=num_cols[0],
+                template="plotly_dark",
+                title=f"{num_cols[0]} Share",
+            )
         elif chart_type == "scatter" and len(num_cols) >= 2:
             hover_col = cat_cols[0] if cat_cols else None
-            fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark", title="Metric Correlation")
+            fig = px.scatter(
+                df.head(200),
+                x=num_cols[0],
+                y=num_cols[1],
+                hover_name=hover_col,
+                template="plotly_dark",
+                title="Metric Correlation",
+            )
         elif cat_cols:
-            fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], color=cat_cols[0], template="plotly_dark", title=f"{num_cols[0]} by {cat_cols[0]}")
+            fig = px.bar(
+                df.head(15),
+                x=cat_cols[0],
+                y=num_cols[0],
+                color=cat_cols[0],
+                template="plotly_dark",
+                title=f"{num_cols[0]} by {cat_cols[0]}",
+            )
         else:
             fig = px.bar(df.head(15), y=num_cols[0], template="plotly_dark", title=num_cols[0])
         st.plotly_chart(style_chart(fig, showlegend=False), use_container_width=True, key=f"{key_prefix}_c1")
@@ -302,10 +329,25 @@ def render_question_dashboard(
                 var_name="metric",
                 value_name="value",
             )
-            fig2 = px.bar(melted, x=cat_cols[0], y="value", color="metric", barmode="group", template="plotly_dark", title="Multi-Metric Comparison")
+            fig2 = px.bar(
+                melted,
+                x=cat_cols[0],
+                y="value",
+                color="metric",
+                barmode="group",
+                template="plotly_dark",
+                title="Multi-Metric Comparison",
+            )
             st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         elif cat_cols:
-            fig2 = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], hole=0.45, template="plotly_dark", title="Contribution Breakdown")
+            fig2 = px.pie(
+                df.head(10),
+                names=cat_cols[0],
+                values=num_cols[0],
+                hole=0.45,
+                template="plotly_dark",
+                title="Contribution Breakdown",
+            )
             st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         else:
             st.dataframe(df, use_container_width=True, key=f"{key_prefix}_c2_tbl")
@@ -448,107 +490,3 @@ def save_csv_to_sqlite(uploaded_file) -> tuple[str, str, pd.DataFrame]:
     finally:
         conn.close()
     return str(out_path), table_name, df_csv
-
-
-# --- Session Defaults ---
-st.session_state.setdefault("messages", [])
-st.session_state.setdefault("pending_question", "")
-st.session_state.setdefault("cross_filter", None)
-st.session_state.setdefault("custom_db", None)
-st.session_state.setdefault("custom_table", None)
-st.session_state.setdefault("custom_filename", None)
-st.session_state.setdefault("db_download_error", None)
-st.session_state.setdefault("pinned_insights", [])
-st.session_state.setdefault("last_uploaded_df", None)
-
-active_db = st.session_state["custom_db"] or str(ensure_default_db())
-active_table = st.session_state["custom_table"] or "shipments"
-is_custom_dataset = bool(st.session_state["custom_db"])
-db_exists = is_custom_dataset or (Path(active_db).exists() and Path(active_db).stat().st_size > 0)
-
-# --- Sidebar ---
-with st.sidebar:
-    st.markdown("### Navigation")
-    page = st.radio(
-        "Go to",
-        ["Home", "Dashboard", "AI SQL Agent", "Custom Report", "Upload CSV"],
-        label_visibility="collapsed",
-    )
-    st.divider()
-    if is_custom_dataset:
-        st.success(f"Active CSV: {st.session_state['custom_filename']}")
-    elif db_exists:
-        st.caption("Active Dataset: DataCo Supply Chain")
-    else:
-        st.warning("Default DB missing (Upload CSV to start)")
-    st.caption(f"Pinned Insights: {len(st.session_state['pinned_insights'])}")
-    api_key = st.text_input("Gemini API Key (Session Only)", type="password")
-    st.caption("Stored only in memory; never saved to disk or GitHub.")
-
-# --- PAGE 1: HOME ---
-if page == "Home":
-    if not db_exists:
-        st.title("Supply Chain AI Analytics")
-        msg = (
-            "Default `data/analytics.db` is not available in this environment. "
-            "Open **Upload CSV** from the sidebar to load a CSV file, then use **Dashboard** and **AI SQL Agent**."
-        )
-        if st.session_state.get("db_download_error"):
-            msg += f"\n\nRelease download error: `{st.session_state['db_download_error']}`"
-        st.warning(msg)
-        st.caption("Built by Asif Raza")
-    else:
-        df_home = load_dashboard_data(active_db, active_table)
-        title_text = (
-            f"Custom Dataset Analytics — {st.session_state['custom_filename']}"
-            if is_custom_dataset
-            else "Supply Chain AI Analytics"
-        )
-        st.title(title_text)
-        st.write(
-            f"Currently active table **`{active_table}`** with **{len(df_home):,} rows** and "
-            f"**{len(df_home.columns)} columns**. Switch to **Dashboard** for interactive charts, "
-            "**AI SQL Agent** for dynamic dashboards, or **Custom Report** for pinned insights."
-        )
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Dataset Rows", f"{len(df_home):,}")
-        c2.metric("Columns", f"{len(df_home.columns)}")
-        c3.metric("Source Mode", "Uploaded CSV" if is_custom_dataset else "DataCo DB")
-        c4.metric("SQL Guardrail", "Read-Only")
-        st.caption("Built by Asif Raza")
-
-# --- PAGE 2: INTERACTIVE DASHBOARD ---
-elif page == "Dashboard":
-    if not db_exists:
-        st.title("Interactive Dashboard")
-        st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
-        st.stop()
-
-    df = load_dashboard_data(active_db, active_table)
-    st.title(
-        f"Interactive Dashboard — {st.session_state['custom_filename']}"
-        if is_custom_dataset
-        else "Supply Chain Interactive Dashboard"
-    )
-
-    has_dataco_schema = DATACO_REQUIRED_COLS.issubset(set(df.columns))
-
-    try:
-        if has_dataco_schema:
-            with st.expander("Slicers & Filters", expanded=True):
-                s1, s2, s3, s4 = st.columns(4)
-                markets = sorted(df["market"].dropna().unique().tolist())
-                modes = sorted(df["shipping_mode"].dropna().unique().tolist())
-                statuses = sorted(df["order_status"].dropna().unique().tolist())
-                segments = sorted(df["customer_segment"].dropna().unique().tolist())
-
-                sel_market = s1.multiselect("Market", markets, default=markets, key="sl_market")
-                sel_mode = s2.multiselect("Shipping Mode", modes, default=modes, key="sl_mode")
-                sel_status = s3.multiselect("Order Status", statuses, default=statuses, key="sl_status")
-                sel_segment = s4.multiselect("Customer Segment", segments, default=segments, key="sl_seg")
-
-                valid_dates = df["order_date"].dropna() if "order_date" in df.columns else pd.Series(dtype="datetime64[ns]")
-                d1, d2 = st.columns([3, 1])
-                if not valid_dates.empty:
-                    min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
-                    date
