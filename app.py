@@ -362,4 +362,199 @@ elif page == "Dashboard":
             late_rate = float(fdf["late_delivery_risk"].mean() * 100)
 
             k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric("Total Sales
+            k1.metric("Total Sales", f"USD {total_sales / 1e6:,.2f}M")
+            k2.metric("Total Profit", f"USD {total_profit / 1e6:,.2f}M")
+            k3.metric("Profit Margin", f"{margin:,.1f}%")
+            k4.metric("Late Delivery Rate", f"{late_rate:,.1f}%")
+            k5.metric("Records", f"{len(fdf):,}")
+
+            mkt_summary = fdf.groupby("market", as_index=False).agg(
+                sales=("sales", "sum"),
+                profit=("order_profit_per_order", "sum"),
+                late_pct=("late_delivery_risk", lambda s: float(s.mean() * 100)),
+            )
+
+            alerts = [
+                f"{row['market']}: Late {row['late_pct']:.1f}% (>55%)"
+                for _, row in mkt_summary.iterrows()
+                if row["late_pct"] > 55.0
+            ]
+            if alerts:
+                st.warning("Anomaly Alerts: " + " | ".join(alerts))
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader("Monthly Sales Trend")
+                if "month" in fdf.columns:
+                    monthly = (
+                        fdf[fdf["month"] != "NaT"]
+                        .groupby("month", as_index=False)["sales"]
+                        .sum()
+                        .sort_values("month")
+                    )
+                    fig_trend = px.line(monthly, x="month", y="sales", markers=True, template="plotly_dark")
+                    plot_clickable(fig_trend, "trend_chart")
+
+            with c2:
+                st.subheader("Late Delivery Rate (%) — Click Bar to Cross-Filter")
+                mode_late = (
+                    fdf.groupby("shipping_mode", as_index=False)["late_delivery_risk"]
+                    .mean()
+                    .assign(late_delivery_pct=lambda d: d["late_delivery_risk"] * 100)
+                    .sort_values("late_delivery_pct", ascending=False)
+                )
+                fig_late = px.bar(
+                    mode_late,
+                    x="shipping_mode",
+                    y="late_delivery_pct",
+                    color="shipping_mode",
+                    template="plotly_dark",
+                )
+                ev_late = plot_clickable(fig_late, "late_chart", showlegend=False)
+                picked_mode = extract_selected_point(ev_late)
+                if picked_mode and st.session_state.get("cross_filter") != ("shipping_mode", picked_mode):
+                    st.session_state["cross_filter"] = ("shipping_mode", picked_mode)
+                    st.rerun()
+
+            c3, c4 = st.columns(2)
+            with c3:
+                st.subheader("Profit by Market — Click Bar to Cross-Filter")
+                mkt_bar = mkt_summary.sort_values("profit", ascending=True)
+                fig_mkt = px.bar(mkt_bar, x="profit", y="market", orientation="h", template="plotly_dark")
+                ev_mkt = plot_clickable(fig_mkt, "mkt_chart", showlegend=False)
+                picked_mkt = extract_selected_point(ev_mkt)
+                if picked_mkt and st.session_state.get("cross_filter") != ("market", picked_mkt):
+                    st.session_state["cross_filter"] = ("market", picked_mkt)
+                    st.rerun()
+
+            with c4:
+                st.subheader("Sales vs Profit by Customer Segment")
+                seg_df = (
+                    fdf.groupby("customer_segment", as_index=False)
+                    .agg(sales=("sales", "sum"), profit=("order_profit_per_order", "sum"))
+                    .melt(id_vars="customer_segment", value_vars=["sales", "profit"], var_name="variable", value_name="value")
+                )
+                fig_seg = px.bar(seg_df, x="customer_segment", y="value", color="variable", barmode="group", template="plotly_dark")
+                plot_clickable(fig_seg, "seg_chart", showlegend=True)
+
+            summary_lines = [
+                f"- Total Sales: USD {total_sales / 1e6:,.2f}M",
+                f"- Total Profit: USD {total_profit / 1e6:,.2f}M",
+                f"- Profit Margin: {margin:,.1f}%",
+                f"- Late Delivery Rate: {late_rate:,.1f}%",
+                f"- Records: {len(fdf):,}",
+            ]
+            report_md = build_executive_report(summary_lines, alerts, st.session_state["messages"])
+            e1, e2 = st.columns(2)
+            e1.download_button(
+                "Export Executive Report (Markdown)",
+                data=report_md,
+                file_name="executive_report.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+            e2.download_button(
+                "Export Printable Report (HTML / Save as PDF)",
+                data=build_printable_html(report_md),
+                file_name="executive_report.html",
+                mime="text/html",
+                use_container_width=True,
+            )
+        else:
+            st.info("Custom schema detected — showing generic overview charts.")
+            num_cols = df.select_dtypes(include="number").columns.tolist()
+            cat_cols = [c for c in df.columns if c not in num_cols]
+            if cat_cols and num_cols:
+                fig_gen = px.bar(df.head(20), x=cat_cols[0], y=num_cols[0], template="plotly_dark")
+                st.plotly_chart(style_chart(fig_gen), use_container_width=True)
+            st.dataframe(df.head(100), use_container_width=True)
+    except Exception as exc:
+        st.error(f"Dashboard render error: {exc}")
+        st.exception(exc)
+
+# --- PAGE 3: AI SQL AGENT ---
+elif page == "AI SQL Agent":
+    st.title("AI SQL Agent")
+    if not db_exists:
+        st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
+        st.stop()
+
+    try:
+        for msg in st.session_state["messages"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("sql"):
+                    st.code(msg["sql"], language="sql")
+                if msg.get("df") is not None and not msg["df"].empty:
+                    st.dataframe(msg["df"], use_container_width=True)
+                    render_ai_chart(msg["df"], msg.get("chart_type", "none"))
+
+        prompt = st.chat_input("Ask a question about your dataset (read-only SQL)")
+        if prompt:
+            if not api_key:
+                st.warning("Sidebar mein **Gemini API Key** daalo pehle.")
+            else:
+                st.session_state["messages"].append({"role": "user", "content": prompt})
+                with st.chat_message("user"):
+                    st.markdown(prompt)
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Generating & executing SQL..."):
+                        result = run_agent(
+                            question=prompt,
+                            db_path=active_db,
+                            table_name=active_table,
+                            api_key=api_key,
+                        )
+                        sql = result.get("sql", "")
+                        answer = result.get("answer", "Done.")
+                        chart_type = result.get("chart_type", "none")
+                        res_df = pd.DataFrame()
+                        sql_err = None
+                        if sql:
+                            res_df, sql_err = normalize_sql_result(execute_safe_sql(active_db, sql))
+                        if sql_err:
+                            st.warning(f"SQL warning: {sql_err}")
+
+                        st.markdown(answer)
+                        if sql:
+                            st.code(sql, language="sql")
+                        if not res_df.empty:
+                            st.dataframe(res_df, use_container_width=True)
+                            render_ai_chart(res_df, chart_type)
+
+                        st.session_state["messages"].append(
+                            {
+                                "role": "assistant",
+                                "content": answer,
+                                "sql": sql,
+                                "df": res_df,
+                                "chart_type": chart_type,
+                            }
+                        )
+    except Exception as exc:
+        st.error(f"AI SQL Agent error: {exc}")
+        st.exception(exc)
+
+# --- PAGE 4: UPLOAD CSV ---
+elif page == "Upload CSV":
+    st.title("Upload CSV")
+    try:
+        uploaded = st.file_uploader("Upload a CSV file to override the default dataset", type=["csv"])
+        if uploaded is not None:
+            db_out, tbl_name = save_csv_to_sqlite(uploaded)
+            st.session_state["custom_db"] = db_out
+            st.session_state["custom_table"] = tbl_name
+            st.session_state["custom_filename"] = uploaded.name
+            st.session_state["cross_filter"] = None
+            st.success(f"Loaded `{uploaded.name}` into table `{tbl_name}`. Switch to **Home**, **Dashboard**, or **AI SQL Agent**.")
+
+        if st.session_state.get("custom_db") and st.button("Reset to Default DataCo DB"):
+            st.session_state["custom_db"] = None
+            st.session_state["custom_table"] = None
+            st.session_state["custom_filename"] = None
+            st.session_state["cross_filter"] = None
+            st.rerun()
+    except Exception as exc:
+        st.error(f"Upload CSV error: {exc}")
+        st.exception(exc)
