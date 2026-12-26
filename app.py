@@ -34,9 +34,40 @@ DATACO_REQUIRED_COLS = {
     "order_date_(dateorders)",
 }
 
+DATACO_DEMO_PROMPTS = [
+    "Show total sales and total profit by market, sorted by sales descending",
+    "Show late delivery rate percentage by shipping mode",
+    "Compare total sales, total profit, and order count by customer segment",
+    "Show monthly sales trend across all orders",
+]
+
+SUPERSTORE_DEMO_PROMPTS = [
+    "Show total sales and total profit by region, sorted by sales descending",
+    "Compare total sales, total profit, and order quantity by category",
+    "List top 10 sub-categories with lowest total profit and their total sales",
+    "Show monthly sales and profit trend across order dates",
+]
+
 FORBIDDEN_SQL_RE = re.compile(
     r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|replace|truncate)\b",
     re.IGNORECASE,
+)
+
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetric"] {
+        background-color: #1E293B;
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        border-radius: 10px;
+        padding: 12px 14px;
+    }
+    [data-testid="stMetric"]:hover {
+        border-color: #38BDF8;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -199,7 +230,6 @@ def render_question_dashboard(df: pd.DataFrame, chart_type: str, question: str =
 
     st.markdown("#### Auto-Generated Question Dashboard")
 
-    # KPI Row
     kpi_cols = st.columns(4)
     kpi_cols[0].metric("Rows", f"{len(df):,}")
     if num_cols:
@@ -216,7 +246,6 @@ def render_question_dashboard(df: pd.DataFrame, chart_type: str, question: str =
         st.dataframe(df, use_container_width=True)
         return
 
-    # Row 1: Primary Visual + Comparison/Share Visual
     c1, c2 = st.columns(2)
     with c1:
         if chart_type == "line" and len(df.columns) >= 2:
@@ -248,7 +277,6 @@ def render_question_dashboard(df: pd.DataFrame, chart_type: str, question: str =
         else:
             st.dataframe(df, use_container_width=True, key=f"{key_prefix}_c2_tbl")
 
-    # Row 2: Profit Margin % chart if Sales & Profit are present
     sales_col = next((c for c in num_cols if "sales" in c.lower()), None)
     profit_col = next((c for c in num_cols if "profit" in c.lower()), None)
     if sales_col and profit_col and cat_cols:
@@ -585,6 +613,15 @@ elif page == "AI SQL Agent":
         st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
         st.stop()
 
+    demo_prompts = SUPERSTORE_DEMO_PROMPTS if is_custom_dataset else DATACO_DEMO_PROMPTS
+    st.caption("One-Click Recruiter Demo Prompts:")
+    p_cols = st.columns(len(demo_prompts))
+    for i, demo_q in enumerate(demo_prompts):
+        short_label = demo_q.split(",")[0][:34]
+        if p_cols[i].button(short_label, key=f"demo_q_{i}", use_container_width=True):
+            st.session_state["pending_question"] = demo_q
+            st.rerun()
+
     try:
         for idx, msg in enumerate(st.session_state["messages"]):
             with st.chat_message(msg["role"]):
@@ -601,7 +638,8 @@ elif page == "AI SQL Agent":
                         key_prefix=f"hist_{idx}",
                     )
 
-        prompt = st.chat_input("Ask a question about your dataset (read-only SQL)")
+        typed_prompt = st.chat_input("Ask a question about your dataset (read-only SQL)")
+        prompt = typed_prompt or st.session_state.pop("pending_question", "")
         if prompt:
             if not api_key:
                 st.warning("Sidebar mein **Gemini API Key** daalo pehle.")
