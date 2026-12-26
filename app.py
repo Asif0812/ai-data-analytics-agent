@@ -115,6 +115,19 @@ def extract_selected_point(event) -> str | None:
     return None
 
 
+def normalize_sql_result(result) -> tuple[pd.DataFrame, str | None]:
+    if isinstance(result, pd.DataFrame):
+        return result, None
+    if isinstance(result, tuple):
+        if len(result) == 2 and isinstance(result[0], pd.DataFrame):
+            err = str(result[1]) if result[1] else None
+            return result[0], err
+        if len(result) == 2 and isinstance(result[0], (list, tuple)):
+            rows, cols = result
+            return pd.DataFrame(rows, columns=cols or None), None
+    return pd.DataFrame(), f"Unexpected SQL return type: {type(result).__name__}"
+
+
 def render_ai_chart(df: pd.DataFrame, chart_type: str):
     if df is None or df.empty or chart_type == "none":
         return
@@ -477,8 +490,11 @@ elif page == "AI SQL Agent":
                         answer = result.get("answer", "Done.")
                         chart_type = result.get("chart_type", "none")
                         res_df = pd.DataFrame()
+                        sql_err = None
                         if sql:
-                            res_df = execute_safe_sql(active_db, sql)
+                            res_df, sql_err = normalize_sql_result(execute_safe_sql(active_db, sql))
+                        if sql_err:
+                            st.warning(f"SQL warning: {sql_err}")
 
                         st.markdown(answer)
                         if sql:
