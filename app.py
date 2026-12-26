@@ -253,7 +253,7 @@ elif page == "Dashboard":
         k4.metric("Late Delivery Rate", f"{late_rate:,.1f}%")
         k5.metric("Records", f"{len(fdf):,}")
 
-       mkt_summary = fdf.groupby("market", as_index=False).agg(
+        mkt_summary = fdf.groupby("market", as_index=False).agg(
             sales=("sales", "sum"),
             profit=("order_profit_per_order", "sum"),
             late_pct=("late_delivery_risk", lambda s: s.mean() * 100),
