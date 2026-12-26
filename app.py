@@ -127,6 +127,7 @@ st.session_state.setdefault("custom_filename", None)
 active_db = st.session_state["custom_db"] or str(DB_PATH)
 active_table = st.session_state["custom_table"] or "shipments"
 is_custom_dataset = bool(st.session_state["custom_db"])
+db_exists = is_custom_dataset or Path(active_db).exists()
 
 # --- Sidebar ---
 with st.sidebar:
@@ -139,34 +140,49 @@ with st.sidebar:
     st.divider()
     if is_custom_dataset:
         st.success(f"Active CSV: {st.session_state['custom_filename']}")
-    else:
+    elif Path(active_db).exists():
         st.caption("Active Dataset: DataCo Supply Chain")
+    else:
+        st.warning("Default DB missing (Upload CSV to start)")
     api_key = st.text_input("Gemini API Key (Session Only)", type="password")
     st.caption("Stored only in memory; never saved to disk or GitHub.")
 
 # --- PAGE 1: HOME ---
 if page == "Home":
-    df_home = load_dashboard_data(active_db, active_table)
-    title_text = (
-        f"Custom Dataset Analytics — {st.session_state['custom_filename']}"
-        if is_custom_dataset
-        else "Supply Chain AI Analytics"
-    )
-    st.title(title_text)
-    st.write(
-        f"Currently active table **`{active_table}`** with **{len(df_home):,} rows** and "
-        f"**{len(df_home.columns)} columns**. Switch to **Dashboard** for interactive charts "
-        "or **AI SQL Agent** to ask questions."
-    )
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Dataset Rows", f"{len(df_home):,}")
-    c2.metric("Columns", f"{len(df_home.columns)}")
-    c3.metric("Source Mode", "Uploaded CSV" if is_custom_dataset else "DataCo DB")
-    c4.metric("SQL Guardrail", "Read-Only")
-    st.caption("Built by Asif Raza")
+    if not db_exists:
+        st.title("Supply Chain AI Analytics")
+        st.warning(
+            "Default `data/analytics.db` is not in the GitHub repo (ignored by `.gitignore`). "
+            "Open **Upload CSV** from the sidebar to load a CSV file, then use **Dashboard** and **AI SQL Agent**."
+        )
+        st.caption("Built by Asif Raza")
+    else:
+        df_home = load_dashboard_data(active_db, active_table)
+        title_text = (
+            f"Custom Dataset Analytics — {st.session_state['custom_filename']}"
+            if is_custom_dataset
+            else "Supply Chain AI Analytics"
+        )
+        st.title(title_text)
+        st.write(
+            f"Currently active table **`{active_table}`** with **{len(df_home):,} rows** and "
+            f"**{len(df_home.columns)} columns**. Switch to **Dashboard** for interactive charts "
+            "or **AI SQL Agent** to ask questions."
+        )
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Dataset Rows", f"{len(df_home):,}")
+        c2.metric("Columns", f"{len(df_home.columns)}")
+        c3.metric("Source Mode", "Uploaded CSV" if is_custom_dataset else "DataCo DB")
+        c4.metric("SQL Guardrail", "Read-Only")
+        st.caption("Built by Asif Raza")
 
 # --- PAGE 2: INTERACTIVE DASHBOARD ---
 elif page == "Dashboard":
+    if not db_exists:
+        st.title("Interactive Dashboard")
+        st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
+        st.stop()
+
     df = load_dashboard_data(active_db, active_table)
     st.title(
         f"Interactive Dashboard — {st.session_state['custom_filename']}"
@@ -240,207 +256,4 @@ elif page == "Dashboard":
         mkt_summary = fdf.groupby("market", as_index=False).agg(
             sales=("sales", "sum"),
             profit=("order_profit_per_order", "sum"),
-            late_pct=("late_delivery_risk", lambda s: s.mean() * 100),
-        )
-        mkt_summary["margin_pct"] = (mkt_summary["profit"] / mkt_summary["sales"].replace(0, pd.NA)) * 100
-        alerts = []
-        for _, row in mkt_summary.iterrows():
-            reasons = []
-            if row["late_pct"] > 55:
-                reasons.append(f"Late {row['late_pct']:.1f}% (>55%)")
-            if pd.notna(row["margin_pct"]) and row["margin_pct"] < 0:
-                reasons.append(f"Margin {row['margin_pct']:.1f}% (<0%)")
-            if reasons:
-                alerts.append(f"**{row['market']}**: " + ", ".join(reasons))
-        if alerts:
-            st.warning("Anomaly Alerts: " + " | ".join(alerts))
-
-        st.divider()
-        r1c1, r1c2 = st.columns(2)
-        with r1c1:
-            if "month" in fdf.columns:
-                monthly = fdf.groupby("month", as_index=False)["sales"].sum().sort_values("month")
-                fig1 = px.line(monthly, x="month", y="sales", markers=True, title="Monthly Sales Trend", template="plotly_dark")
-                st.plotly_chart(style_chart(fig1), use_container_width=True)
-
-        with r1c2:
-            mode_late = (
-                fdf.groupby("shipping_mode", as_index=False)["late_delivery_risk"]
-                .mean()
-                .sort_values("late_delivery_risk", ascending=False)
-            )
-            mode_late["late_delivery_pct"] = mode_late["late_delivery_risk"] * 100
-            fig2 = px.bar(
-                mode_late,
-                x="shipping_mode",
-                y="late_delivery_pct",
-                color="shipping_mode",
-                title="Late Delivery Rate (%) — Click Bar to Cross-Filter",
-                template="plotly_dark",
-            )
-            ev2 = st.plotly_chart(style_chart(fig2, showlegend=False), use_container_width=True, on_select="rerun", key="chart_mode_cross")
-            pts2 = (ev2 or {}).get("selection", {}).get("points", [])
-            if pts2 and pts2[0].get("x") and st.session_state.get("cross_filter") != ("shipping_mode", pts2[0]["x"]):
-                st.session_state["cross_filter"] = ("shipping_mode", pts2[0]["x"])
-                st.rerun()
-
-        r2c1, r2c2 = st.columns(2)
-        with r2c1:
-            mkt_bar = mkt_summary.sort_values("profit", ascending=True)
-            fig3 = px.bar(mkt_bar, x="profit", y="market", orientation="h", title="Profit by Market — Click Bar to Cross-Filter", template="plotly_dark")
-            ev3 = st.plotly_chart(style_chart(fig3), use_container_width=True, on_select="rerun", key="chart_market_cross")
-            pts3 = (ev3 or {}).get("selection", {}).get("points", [])
-            if pts3 and pts3[0].get("y") and st.session_state.get("cross_filter") != ("market", pts3[0]["y"]):
-                st.session_state["cross_filter"] = ("market", pts3[0]["y"])
-                st.rerun()
-
-        with r2c2:
-            seg_df = fdf.groupby("customer_segment", as_index=False).agg(
-                sales=("sales", "sum"),
-                profit=("order_profit_per_order", "sum"),
-            )
-            fig4 = px.bar(seg_df, x="customer_segment", y=["sales", "profit"], barmode="group", title="Sales vs Profit by Customer Segment", template="plotly_dark")
-            st.plotly_chart(style_chart(fig4), use_container_width=True)
-
-        summary_lines = [
-            f"- Total Sales: USD {total_sales / 1e6:,.2f}M",
-            f"- Total Profit: USD {total_profit / 1e6:,.2f}M",
-            f"- Profit Margin: {margin:,.1f}%",
-            f"- Late Delivery Rate: {late_rate:,.1f}%",
-            f"- Records: {len(fdf):,}",
-        ]
-    else:
-        # Dynamic Dashboard for ANY uploaded CSV schema
-        cat_cols = df.select_dtypes(exclude="number").columns.tolist()
-        num_cols = df.select_dtypes(include="number").columns.tolist()
-
-        fdf = df.copy()
-        if cat_cols:
-            filter_col = st.selectbox("Filter Column", cat_cols)
-            vals = sorted(fdf[filter_col].dropna().astype(str).unique().tolist())
-            sel_vals = st.multiselect(f"Filter {filter_col}", vals, default=vals[: min(len(vals), 20)])
-            if sel_vals:
-                fdf = fdf[fdf[filter_col].astype(str).isin(sel_vals)]
-
-        k1, k2, k3 = st.columns(3)
-        k1.metric("Rows", f"{len(fdf):,}")
-        k2.metric("Columns", f"{len(fdf.columns)}")
-        k3.metric("Numeric Columns", f"{len(num_cols)}")
-
-        alerts = []
-        summary_lines = [f"- Rows: {len(fdf):,}", f"- Columns: {len(fdf.columns)}"]
-
-        if cat_cols and num_cols:
-            c_left, c_right = st.columns(2)
-            group_col = cat_cols[0]
-            metric_col = num_cols[0]
-            grouped = fdf.groupby(group_col, as_index=False)[metric_col].sum().sort_values(metric_col, ascending=False).head(15)
-            fig_a = px.bar(grouped, x=group_col, y=metric_col, title=f"Top {group_col} by {metric_col}", template="plotly_dark")
-            c_left.plotly_chart(style_chart(fig_a), use_container_width=True)
-
-            fig_b = px.pie(grouped.head(8), names=group_col, values=metric_col, title=f"{metric_col} Share by {group_col}", template="plotly_dark")
-            c_right.plotly_chart(style_chart(fig_b), use_container_width=True)
-
-        st.dataframe(fdf.head(100), use_container_width=True)
-
-    report_md = build_executive_report(summary_lines, alerts, st.session_state["messages"])
-    ex1, ex2 = st.columns(2)
-    ex1.download_button("Export Executive Report (Markdown)", report_md.encode("utf-8"), file_name="executive_report.md", mime="text/markdown", use_container_width=True)
-    ex2.download_button("Export Printable Report (HTML / Save as PDF)", build_printable_html(report_md).encode("utf-8"), file_name="executive_report.html", mime="text/html", use_container_width=True)
-
-# --- PAGE 3: AI SQL AGENT ---
-elif page == "AI SQL Agent":
-    st.title("AI SQL Analytics Agent")
-    st.caption(f"Active source: `{Path(active_db).name}` -> table `{active_table}`")
-
-    for idx, msg in enumerate(st.session_state["messages"]):
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if msg.get("sql"):
-                with st.expander("Generated SQL"):
-                    st.code(msg["sql"], language="sql")
-            if msg.get("df") is not None and not msg["df"].empty:
-                render_ai_chart(msg["df"], msg.get("chart_type", "bar"))
-                st.dataframe(msg["df"].head(100), use_container_width=True)
-            if msg.get("followups"):
-                cols = st.columns(len(msg["followups"]))
-                for f_i, fq in enumerate(msg["followups"]):
-                    if cols[f_i].button(fq, key=f"fq_{idx}_{f_i}", use_container_width=True):
-                        st.session_state["pending_question"] = fq
-                        st.rerun()
-
-    typed_q = st.chat_input("Ask anything about the active dataset...")
-    question = typed_q or st.session_state.pop("pending_question", "")
-
-    if question:
-        if not api_key.strip():
-            st.warning("Please enter your Gemini API Key in the sidebar first.")
-            st.stop()
-
-        st.session_state["messages"].append({"role": "user", "content": question})
-        with st.chat_message("user"):
-            st.markdown(question)
-
-        with st.chat_message("assistant"):
-            with st.spinner("Planning, querying SQLite, routing chart, and verifying..."):
-                state = run_agent(question, api_key, db_path=active_db, table_name=active_table)
-                df, _ = execute_safe_sql(state["sql"], db_path=active_db) if state.get("sql") else (None, None)
-
-            st.markdown(state["answer"])
-            if state.get("sql"):
-                with st.expander("Generated SQL"):
-                    st.code(state["sql"], language="sql")
-
-            chart_type = state.get("chart_type", "bar")
-            if isinstance(df, pd.DataFrame) and not df.empty:
-                render_ai_chart(df, chart_type)
-                st.dataframe(df.head(100), use_container_width=True)
-                st.download_button("Download Result CSV", df.to_csv(index=False).encode("utf-8"), file_name="query_result.csv", mime="text/csv")
-
-            followups = state.get("followups", [])
-            if followups:
-                cols = st.columns(len(followups))
-                for f_i, fq in enumerate(followups):
-                    if cols[f_i].button(fq, key=f"new_fq_{f_i}", use_container_width=True):
-                        st.session_state["pending_question"] = fq
-                        st.rerun()
-
-        st.session_state["messages"].append(
-            {
-                "role": "assistant",
-                "content": state["answer"],
-                "sql": state.get("sql", ""),
-                "df": df,
-                "chart_type": chart_type,
-                "followups": followups,
-            }
-        )
-
-# --- PAGE 4: UPLOAD CSV MODE ---
-elif page == "Upload CSV":
-    st.title("Upload Your Own CSV (Temporary SQLite)")
-    uploaded = st.file_uploader("Upload a CSV file", type=["csv"])
-    if uploaded:
-        raw_df = pd.read_csv(uploaded)
-        raw_df.columns = [re.sub(r"[^0-9a-zA-Z_]+", "_", c.strip()).strip("_").lower() for c in raw_df.columns]
-        tmp_path = Path(tempfile.gettempdir()) / "uploaded_analytics.db"
-        conn = sqlite3.connect(tmp_path)
-        raw_df.to_sql("uploaded_data", conn, if_exists="replace", index=False)
-        conn.close()
-
-        st.session_state["custom_db"] = str(tmp_path)
-        st.session_state["custom_table"] = "uploaded_data"
-        st.session_state["custom_filename"] = uploaded.name
-        st.session_state["cross_filter"] = None
-        load_dashboard_data.clear()
-
-        st.success(f"Loaded {len(raw_df):,} rows from `{uploaded.name}`. Home, Dashboard, and AI SQL Agent now use this dataset.")
-        st.dataframe(raw_df.head(20), use_container_width=True)
-
-    if st.session_state.get("custom_db") and st.button("Reset Back to Supply Chain DB"):
-        st.session_state["custom_db"] = None
-        st.session_state["custom_table"] = None
-        st.session_state["custom_filename"] = None
-        st.session_state["cross_filter"] = None
-        load_dashboard_data.clear()
-        st.rerun()
+            late_pct=("late_delivery_risk", lambda s: s
