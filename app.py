@@ -512,4 +512,43 @@ if page == "Home":
         )
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Dataset Rows", f"{len(df_home):,}")
-        c2.metric("Columns", f"{len(df
+        c2.metric("Columns", f"{len(df_home.columns)}")
+        c3.metric("Source Mode", "Uploaded CSV" if is_custom_dataset else "DataCo DB")
+        c4.metric("SQL Guardrail", "Read-Only")
+        st.caption("Built by Asif Raza")
+
+# --- PAGE 2: INTERACTIVE DASHBOARD ---
+elif page == "Dashboard":
+    if not db_exists:
+        st.title("Interactive Dashboard")
+        st.warning("No database found yet. Go to **Upload CSV** in the sidebar to load a dataset.")
+        st.stop()
+
+    df = load_dashboard_data(active_db, active_table)
+    st.title(
+        f"Interactive Dashboard — {st.session_state['custom_filename']}"
+        if is_custom_dataset
+        else "Supply Chain Interactive Dashboard"
+    )
+
+    has_dataco_schema = DATACO_REQUIRED_COLS.issubset(set(df.columns))
+
+    try:
+        if has_dataco_schema:
+            with st.expander("Slicers & Filters", expanded=True):
+                s1, s2, s3, s4 = st.columns(4)
+                markets = sorted(df["market"].dropna().unique().tolist())
+                modes = sorted(df["shipping_mode"].dropna().unique().tolist())
+                statuses = sorted(df["order_status"].dropna().unique().tolist())
+                segments = sorted(df["customer_segment"].dropna().unique().tolist())
+
+                sel_market = s1.multiselect("Market", markets, default=markets, key="sl_market")
+                sel_mode = s2.multiselect("Shipping Mode", modes, default=modes, key="sl_mode")
+                sel_status = s3.multiselect("Order Status", statuses, default=statuses, key="sl_status")
+                sel_segment = s4.multiselect("Customer Segment", segments, default=segments, key="sl_seg")
+
+                valid_dates = df["order_date"].dropna() if "order_date" in df.columns else pd.Series(dtype="datetime64[ns]")
+                d1, d2 = st.columns([3, 1])
+                if not valid_dates.empty:
+                    min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
+                    date
