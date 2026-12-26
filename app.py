@@ -18,6 +18,22 @@ st.set_page_config(
 )
 
 DB_PATH = Path("data/analytics.db")
+import urllib.request
+
+RELEASE_DB_URL = "https://github.com/Asif0812/ai-data-analytics-agent/releases/download/v1.0-data/analytics.db"
+TMP_DB_PATH = Path(tempfile.gettempdir()) / "analytics.db"
+
+def ensure_default_db() -> Path:
+    if DB_PATH.exists():
+        return DB_PATH
+    if TMP_DB_PATH.exists() and TMP_DB_PATH.stat().st_size > 0:
+        return TMP_DB_PATH
+    if RELEASE_DB_URL:
+        TMP_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(RELEASE_DB_URL, TMP_DB_PATH)
+        return TMP_DB_PATH
+    return DB_PATH
+
 CHART_BG = "#0F172A"
 
 DATACO_REQUIRED_COLS = {
@@ -124,7 +140,7 @@ st.session_state.setdefault("custom_db", None)
 st.session_state.setdefault("custom_table", None)
 st.session_state.setdefault("custom_filename", None)
 
-active_db = st.session_state["custom_db"] or str(DB_PATH)
+active_db = st.session_state["custom_db"] or str(ensure_default_db())
 active_table = st.session_state["custom_table"] or "shipments"
 is_custom_dataset = bool(st.session_state["custom_db"])
 db_exists = is_custom_dataset or Path(active_db).exists()
