@@ -221,14 +221,33 @@ def run_query_for_dashboard(db_path: str, sql: str) -> tuple[pd.DataFrame, str |
     return df, err
 
 
-def render_question_dashboard(df: pd.DataFrame, chart_type: str, question: str = "", key_prefix: str = "q"):
+def render_question_dashboard(
+    df: pd.DataFrame,
+    chart_type: str,
+    question: str = "",
+    sql: str = "",
+    answer: str = "",
+    key_prefix: str = "q",
+):
     if df is None or df.empty:
         return
 
     num_cols = df.select_dtypes(include="number").columns.tolist()
     cat_cols = [c for c in df.columns if c not in num_cols]
 
-    st.markdown("#### Auto-Generated Question Dashboard")
+    hdr_l, hdr_r = st.columns([4, 1])
+    hdr_l.markdown("#### Auto-Generated Question Dashboard")
+    if hdr_r.button("Pin to Report", key=f"{key_prefix}_pin", use_container_width=True):
+        pinned_item = {
+            "question": question or "Custom Query",
+            "answer": answer,
+            "sql": sql,
+            "chart_type": chart_type,
+            "df": df.copy(),
+            "pinned_at": datetime.now().strftime("%H:%M"),
+        }
+        st.session_state["pinned_insights"].append(pinned_item)
+        st.toast("Pinned to Custom Report!", icon="📌")
 
     kpi_cols = st.columns(4)
     kpi_cols[0].metric("Rows", f"{len(df):,}")
@@ -305,7 +324,54 @@ def render_question_dashboard(df: pd.DataFrame, chart_type: str, question: str =
     )
 
 
-def build_executive_report(summary_lines: list[str], alerts: list[str], messages: list[dict]) -> str:
+def render_data_health_audit(df: pd.DataFrame):
+    st.subheader("Data Health Audit")
+    dup_count = int(df.duplicated().sum())
+    num_cols = df.select_dtypes(include="number").columns.tolist()
+    date_cols = [c for c in df.columns if "date" in c.lower()]
+    cat_cols = [c for c in df.columns if c not in num_cols and c not in date_cols]
+
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("Duplicate Rows", f"{dup_count:,}")
+    h2.metric("Numeric Columns", f"{len(num_cols)}")
+    h3.metric("Date-Like Columns", f"{len(date_cols)}")
+    h4.metric("Categorical Columns", f"{len(cat_cols)}")
+
+    null_pct = (df.isna().mean() * 100).round(2)
+    audit_df = pd.DataFrame(
+        {
+            "column": df.columns,
+            "dtype": [str(df[c].dtype) for c in df.columns],
+            "missing_pct": [float(null_pct[c]) for c in df.columns],
+            "unique_values": [int(df[c].nunique(dropna=True)) for c in df.columns],
+        }
+    ).sort_values("missing_pct", ascending=False)
+
+    flags = []
+    high_null_cols = audit_df[audit_df["missing_pct"] > 20.0]["column"].tolist()
+    if high_null_cols:
+        flags.append(f"High missing (>20%): {', '.join(high_null_cols[:5])}")
+    if dup_count > 0:
+        flags.append(f"{dup_count:,} duplicate rows detected")
+    for pcol in [c for c in num_cols if "profit" in c.lower()]:
+        neg_cnt = int((df[pcol] < 0).sum())
+        if neg_cnt > 0:
+            flags.append(f"{neg_cnt:,} negative values in {pcol}")
+
+    if flags:
+        st.warning("Quality Flags: " + " | ".join(flags))
+    else:
+        st.success("No major data quality issues detected.")
+
+    st.dataframe(audit_df, use_container_width=True)
+
+
+def build_executive_report(
+    summary_lines: list[str],
+    alerts: list[str],
+    messages: list[dict],
+    pinned_insights: list[dict] | None = None,
+) -> str:
     lines = [
         "# Analytics Executive Report",
         f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
@@ -315,9 +381,20 @@ def build_executive_report(summary_lines: list[str], alerts: list[str], messages
         "",
         "## Rule-Based Anomaly Alerts",
         *(f"- {a}" for a in alerts or ["No critical threshold breaches detected."]),
-        "",
-        "## AI Agent Q&A",
     ]
+    if pinned_insights:
+        lines.extend(["", "## Pinned Custom Report Insights"])
+        for idx, item in enumerate(pinned_insights, start=1):
+            lines.append(f"\n### {idx}. {item.get('question', 'Insight')} ({item.get('pinned_at', '')})")
+            if item.get("answer"):
+                lines.append(item["answer"])
+            if item.get("sql"):
+                lines.append(f"```sql\n{item['sql']}\n```")
+            pdf_item = item.get("df")
+            if isinstance(pdf_item, pd.DataFrame) and not pdf_item.empty:
+                lines.append(pdf_item.head(15).to_markdown(index=False))
+
+    lines.extend(["", "## AI Agent Q&A"])
     for m in messages:
         if m["role"] == "user":
             lines.append(f"\n### Q: {m['content']}")
@@ -346,7 +423,7 @@ def sanitize_table_name(filename: str) -> str:
     return cleaned or "uploaded_dataset"
 
 
-def save_csv_to_sqlite(uploaded_file) -> tuple[str, str]:
+def save_csv_to_sqlite(uploaded_file) -> tuple[str, str, pd.DataFrame]:
     df_csv = pd.read_csv(uploaded_file)
     df_csv.columns = [str(c).strip().lower().replace(" ", "_") for c in df_csv.columns]
     table_name = sanitize_table_name(uploaded_file.name)
@@ -356,7 +433,7 @@ def save_csv_to_sqlite(uploaded_file) -> tuple[str, str]:
         df_csv.to_sql(table_name, conn, if_exists="replace", index=False)
     finally:
         conn.close()
-    return str(out_path), table_name
+    return str(out_path), table_name, df_csv
 
 
 # --- Session Defaults ---
@@ -367,6 +444,8 @@ st.session_state.setdefault("custom_db", None)
 st.session_state.setdefault("custom_table", None)
 st.session_state.setdefault("custom_filename", None)
 st.session_state.setdefault("db_download_error", None)
+st.session_state.setdefault("pinned_insights", [])
+st.session_state.setdefault("last_uploaded_df", None)
 
 active_db = st.session_state["custom_db"] or str(ensure_default_db())
 active_table = st.session_state["custom_table"] or "shipments"
@@ -378,7 +457,7 @@ with st.sidebar:
     st.markdown("### Navigation")
     page = st.radio(
         "Go to",
-        ["Home", "Dashboard", "AI SQL Agent", "Upload CSV"],
+        ["Home", "Dashboard", "AI SQL Agent", "Custom Report", "Upload CSV"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -388,6 +467,7 @@ with st.sidebar:
         st.caption("Active Dataset: DataCo Supply Chain")
     else:
         st.warning("Default DB missing (Upload CSV to start)")
+    st.caption(f"Pinned Insights: {len(st.session_state['pinned_insights'])}")
     api_key = st.text_input("Gemini API Key (Session Only)", type="password")
     st.caption("Stored only in memory; never saved to disk or GitHub.")
 
@@ -413,8 +493,8 @@ if page == "Home":
         st.title(title_text)
         st.write(
             f"Currently active table **`{active_table}`** with **{len(df_home):,} rows** and "
-            f"**{len(df_home.columns)} columns**. Switch to **Dashboard** for interactive charts "
-            "or **AI SQL Agent** to ask questions."
+            f"**{len(df_home.columns)} columns**. Switch to **Dashboard** for interactive charts, "
+            "**AI SQL Agent** for dynamic dashboards, or **Custom Report** for pinned insights."
         )
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Dataset Rows", f"{len(df_home):,}")
@@ -578,7 +658,12 @@ elif page == "Dashboard":
                 f"- Late Delivery Rate: {late_rate:,.1f}%",
                 f"- Records: {len(fdf):,}",
             ]
-            report_md = build_executive_report(summary_lines, alerts, st.session_state["messages"])
+            report_md = build_executive_report(
+                summary_lines,
+                alerts,
+                st.session_state["messages"],
+                st.session_state["pinned_insights"],
+            )
             e1, e2 = st.columns(2)
             e1.download_button(
                 "Export Executive Report (Markdown)",
@@ -635,6 +720,8 @@ elif page == "AI SQL Agent":
                         msg["df"],
                         msg.get("chart_type", "none"),
                         question=msg.get("question", ""),
+                        sql=msg.get("sql", ""),
+                        answer=msg.get("content", ""),
                         key_prefix=f"hist_{idx}",
                     )
 
@@ -674,6 +761,8 @@ elif page == "AI SQL Agent":
                                 res_df,
                                 chart_type,
                                 question=prompt,
+                                sql=sql,
+                                answer=answer,
                                 key_prefix=f"live_{len(st.session_state['messages'])}",
                             )
 
@@ -692,23 +781,72 @@ elif page == "AI SQL Agent":
         st.error(f"AI SQL Agent error: {exc}")
         st.exception(exc)
 
-# --- PAGE 4: UPLOAD CSV ---
+# --- PAGE 4: CUSTOM REPORT ---
+elif page == "Custom Report":
+    st.title("Pinned Custom Report")
+    pinned = st.session_state["pinned_insights"]
+    if not pinned:
+        st.info("Koi insight pin nahi hua hai. **AI SQL Agent** mein kisi bhi query ke dashboard par **Pin to Report** click karo.")
+    else:
+        top_l, top_r, top_c = st.columns([3, 1, 1])
+        report_md = build_executive_report(
+            [f"- Active Table: `{active_table}`", f"- Pinned Insights: {len(pinned)}"],
+            [],
+            [],
+            pinned,
+        )
+        top_r.download_button(
+            "Download MD",
+            data=report_md,
+            file_name="custom_report.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+        top_c.download_button(
+            "Printable HTML",
+            data=build_printable_html(report_md),
+            file_name="custom_report.html",
+            mime="text/html",
+            use_container_width=True,
+        )
+        if top_l.button("Clear All Pinned Insights"):
+            st.session_state["pinned_insights"] = []
+            st.rerun()
+
+        for i, item in enumerate(pinned):
+            st.divider()
+            st.subheader(f"{i + 1}. {item.get('question', 'Insight')}")
+            st.caption(f"Pinned at {item.get('pinned_at', '')}")
+            if item.get("answer"):
+                st.markdown(item["answer"])
+            if item.get("sql"):
+                st.code(item["sql"], language="sql")
+            pdf_item = item.get("df")
+            if isinstance(pdf_item, pd.DataFrame) and not pdf_item.empty:
+                st.dataframe(pdf_item, use_container_width=True)
+
+# --- PAGE 5: UPLOAD CSV ---
 elif page == "Upload CSV":
     st.title("Upload CSV")
     try:
         uploaded = st.file_uploader("Upload a CSV file to override the default dataset", type=["csv"])
         if uploaded is not None:
-            db_out, tbl_name = save_csv_to_sqlite(uploaded)
+            db_out, tbl_name, df_csv = save_csv_to_sqlite(uploaded)
             st.session_state["custom_db"] = db_out
             st.session_state["custom_table"] = tbl_name
             st.session_state["custom_filename"] = uploaded.name
+            st.session_state["last_uploaded_df"] = df_csv
             st.session_state["cross_filter"] = None
             st.success(f"Loaded `{uploaded.name}` into table `{tbl_name}`. Switch to **Home**, **Dashboard**, or **AI SQL Agent**.")
+            render_data_health_audit(df_csv)
+        elif isinstance(st.session_state.get("last_uploaded_df"), pd.DataFrame):
+            render_data_health_audit(st.session_state["last_uploaded_df"])
 
         if st.session_state.get("custom_db") and st.button("Reset to Default DataCo DB"):
             st.session_state["custom_db"] = None
             st.session_state["custom_table"] = None
             st.session_state["custom_filename"] = None
+            st.session_state["last_uploaded_df"] = None
             st.session_state["cross_filter"] = None
             st.rerun()
     except Exception as exc:
