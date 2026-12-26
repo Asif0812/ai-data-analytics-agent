@@ -120,6 +120,10 @@ def normalize_sql_result(result) -> tuple[pd.DataFrame, str | None]:
         return result, None
 
     if isinstance(result, tuple):
+        if len(result) == 2 and result[0] is None:
+            msg = str(result[1]) if result[1] else "SQL execution returned no rows."
+            return pd.DataFrame(), msg
+
         if len(result) >= 2 and isinstance(result[0], bool):
             ok, payload = result[0], result[1]
             if isinstance(payload, pd.DataFrame):
