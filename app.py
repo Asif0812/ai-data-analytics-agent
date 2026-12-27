@@ -807,8 +807,18 @@ elif page == "AI SQL Agent":
                                 "sql_err": sql_err,
                                 "df": res_df,
                                 "chart_type": chart_type,
+                                "followups": result.get("followups", []),
                             }
                         )
+
+        last = st.session_state["messages"][-1] if st.session_state["messages"] else {}
+        for i, question in enumerate(last.get("followups", [])):
+            st.button(
+                question,
+                key=f"followup_{len(st.session_state['messages'])}_{i}",
+                on_click=st.session_state.update,
+                kwargs={"pending_question": question},
+            )
     except Exception as exc:
         st.error(f"AI SQL Agent error: {exc}")
         st.exception(exc)
