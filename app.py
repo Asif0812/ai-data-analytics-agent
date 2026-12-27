@@ -457,7 +457,7 @@ def save_csv_to_sqlite(uploaded_file) -> tuple[str, str, pd.DataFrame]:
             continue
     df_csv.columns = [str(c).strip().lower().replace(" ", "_") for c in df_csv.columns]
     table_name = sanitize_table_name(uploaded_file.name)
-    out_path = Path(tempfile.gettempdir()) / f"custom_{table_name}.db"
+    out_path = Path(tempfile.mkdtemp()) / f"custom_{table_name}.db"
     conn = sqlite3.connect(out_path)
     try:
         df_csv.to_sql(table_name, conn, if_exists="replace", index=False)
