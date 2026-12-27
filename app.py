@@ -101,6 +101,8 @@ def load_dashboard_data(db_path_str: str, table_name: str) -> pd.DataFrame:
         conn.close()
 
     df.columns = [str(c).strip() for c in df.columns]
+    if {"delivery_status", "late_delivery_risk"} <= set(df.columns):
+        df["late_delivery_risk"] = df["late_delivery_risk"].where(df["delivery_status"] != "Shipping canceled")
     if "order_date_(dateorders)" in df.columns:
         df["order_date"] = pd.to_datetime(df["order_date_(dateorders)"], errors="coerce")
         df["month"] = df["order_date"].dt.to_period("M").astype(str)
@@ -617,9 +619,9 @@ elif page == "Dashboard":
             )
 
             alerts = [
-                f"{row['market']}: Late {row['late_pct']:.1f}% (>55%)"
+                f"{row['market']}: Late {row['late_pct']:.1f}% (>57.5%)"
                 for _, row in mkt_summary.iterrows()
-                if row["late_pct"] > 55.0
+                if row["late_pct"] > 57.5
             ]
             if alerts:
                 st.warning("Anomaly Alerts: " + " | ".join(alerts))
@@ -757,7 +759,7 @@ elif page == "AI SQL Agent":
         prompt = typed_prompt or st.session_state.pop("pending_question", "")
         if prompt:
             if not api_key:
-                st.warning("Sidebar mein **Gemini API Key** daalo pehle.")
+                st.warning("Please enter your **Gemini API Key** in the sidebar first.")
             else:
                 st.session_state["messages"].append({"role": "user", "content": prompt})
                 with st.chat_message("user"):
@@ -816,7 +818,7 @@ elif page == "Custom Report":
     st.title("Pinned Custom Report")
     pinned = st.session_state["pinned_insights"]
     if not pinned:
-        st.info("Koi insight pin nahi hua hai. **AI SQL Agent** mein kisi bhi query ke dashboard par **Pin to Report** click karo.")
+        st.info("No insights pinned yet. Click **Pin to Report** on any query dashboard in the **AI SQL Agent**.")
     else:
         top_l, top_r, top_c = st.columns([3, 1, 1])
         report_md = build_executive_report(
