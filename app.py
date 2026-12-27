@@ -221,6 +221,20 @@ def run_query_for_dashboard(db_path: str, sql: str) -> tuple[pd.DataFrame, str |
     return df, err
 
 
+def dataframe_to_markdown(df: pd.DataFrame, max_rows: int = 15) -> str:
+    if df is None or df.empty:
+        return ""
+    sub = df.head(max_rows).copy()
+    cols = [str(c).replace("|", "\\|") for c in sub.columns]
+    header = "| " + " | ".join(cols) + " |"
+    sep = "| " + " | ".join("---" for _ in cols) + " |"
+    rows = []
+    for _, row in sub.iterrows():
+        vals = [str(v).replace("|", "\\|").replace("\n", " ") for v in row]
+        rows.append("| " + " | ".join(vals) + " |")
+    return "\n".join([header, sep, *rows])
+
+
 def render_question_dashboard(
     df: pd.DataFrame,
     chart_type: str,
@@ -268,14 +282,41 @@ def render_question_dashboard(
     c1, c2 = st.columns(2)
     with c1:
         if chart_type == "line" and len(df.columns) >= 2:
-            fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark", title=f"{num_cols[0]} Trend")
+            fig = px.line(
+                df.head(60),
+                x=df.columns[0],
+                y=num_cols[0],
+                markers=True,
+                template="plotly_dark",
+                title=f"{num_cols[0]} Trend",
+            )
         elif chart_type == "pie" and cat_cols:
-            fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark", title=f"{num_cols[0]} Share")
+            fig = px.pie(
+                df.head(10),
+                names=cat_cols[0],
+                values=num_cols[0],
+                template="plotly_dark",
+                title=f"{num_cols[0]} Share",
+            )
         elif chart_type == "scatter" and len(num_cols) >= 2:
             hover_col = cat_cols[0] if cat_cols else None
-            fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark", title="Metric Correlation")
+            fig = px.scatter(
+                df.head(200),
+                x=num_cols[0],
+                y=num_cols[1],
+                hover_name=hover_col,
+                template="plotly_dark",
+                title="Metric Correlation",
+            )
         elif cat_cols:
-            fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], color=cat_cols[0], template="plotly_dark", title=f"{num_cols[0]} by {cat_cols[0]}")
+            fig = px.bar(
+                df.head(15),
+                x=cat_cols[0],
+                y=num_cols[0],
+                color=cat_cols[0],
+                template="plotly_dark",
+                title=f"{num_cols[0]} by {cat_cols[0]}",
+            )
         else:
             fig = px.bar(df.head(15), y=num_cols[0], template="plotly_dark", title=num_cols[0])
         st.plotly_chart(style_chart(fig, showlegend=False), use_container_width=True, key=f"{key_prefix}_c1")
@@ -288,10 +329,25 @@ def render_question_dashboard(
                 var_name="metric",
                 value_name="value",
             )
-            fig2 = px.bar(melted, x=cat_cols[0], y="value", color="metric", barmode="group", template="plotly_dark", title="Multi-Metric Comparison")
+            fig2 = px.bar(
+                melted,
+                x=cat_cols[0],
+                y="value",
+                color="metric",
+                barmode="group",
+                template="plotly_dark",
+                title="Multi-Metric Comparison",
+            )
             st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         elif cat_cols:
-            fig2 = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], hole=0.45, template="plotly_dark", title="Contribution Breakdown")
+            fig2 = px.pie(
+                df.head(10),
+                names=cat_cols[0],
+                values=num_cols[0],
+                hole=0.45,
+                template="plotly_dark",
+                title="Contribution Breakdown",
+            )
             st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         else:
             st.dataframe(df, use_container_width=True, key=f"{key_prefix}_c2_tbl")
@@ -392,7 +448,7 @@ def build_executive_report(
                 lines.append(f"```sql\n{item['sql']}\n```")
             pdf_item = item.get("df")
             if isinstance(pdf_item, pd.DataFrame) and not pdf_item.empty:
-                lines.append(pdf_item.head(15).to_markdown(index=False))
+                lines.append(dataframe_to_markdown(pdf_item, max_rows=15))
 
     lines.extend(["", "## AI Agent Q&A"])
     for m in messages:
@@ -646,9 +702,21 @@ elif page == "Dashboard":
                 seg_df = (
                     fdf.groupby("customer_segment", as_index=False)
                     .agg(sales=("sales", "sum"), profit=("order_profit_per_order", "sum"))
-                    .melt(id_vars="customer_segment", value_vars=["sales", "profit"], var_name="variable", value_name="value")
+                    .melt(
+                        id_vars="customer_segment",
+                        value_vars=["sales", "profit"],
+                        var_name="variable",
+                        value_name="value",
+                    )
                 )
-                fig_seg = px.bar(seg_df, x="customer_segment", y="value", color="variable", barmode="group", template="plotly_dark")
+                fig_seg = px.bar(
+                    seg_df,
+                    x="customer_segment",
+                    y="value",
+                    color="variable",
+                    barmode="group",
+                    template="plotly_dark",
+                )
                 plot_clickable(fig_seg, "seg_chart", showlegend=True)
 
             summary_lines = [
@@ -729,7 +797,7 @@ elif page == "AI SQL Agent":
         prompt = typed_prompt or st.session_state.pop("pending_question", "")
         if prompt:
             if not api_key:
-                st.warning("Sidebar mein **Gemini API Key** daalo pehle.")
+                st.warning("Please enter your **Gemini API Key** in the sidebar first.")
             else:
                 st.session_state["messages"].append({"role": "user", "content": prompt})
                 with st.chat_message("user"):
@@ -786,7 +854,7 @@ elif page == "Custom Report":
     st.title("Pinned Custom Report")
     pinned = st.session_state["pinned_insights"]
     if not pinned:
-        st.info("Koi insight pin nahi hua hai. **AI SQL Agent** mein kisi bhi query ke dashboard par **Pin to Report** click karo.")
+        st.info("No insights pinned yet. Click **Pin to Report** on any query dashboard in **AI SQL Agent**.")
     else:
         top_l, top_r, top_c = st.columns([3, 1, 1])
         report_md = build_executive_report(
@@ -837,7 +905,10 @@ elif page == "Upload CSV":
             st.session_state["custom_filename"] = uploaded.name
             st.session_state["last_uploaded_df"] = df_csv
             st.session_state["cross_filter"] = None
-            st.success(f"Loaded `{uploaded.name}` into table `{tbl_name}`. Switch to **Home**, **Dashboard**, or **AI SQL Agent**.")
+            st.success(
+                f"Loaded `{uploaded.name}` into table `{tbl_name}`. "
+                "Switch to **Home**, **Dashboard**, or **AI SQL Agent**."
+            )
             render_data_health_audit(df_csv)
         elif isinstance(st.session_state.get("last_uploaded_df"), pd.DataFrame):
             render_data_health_audit(st.session_state["last_uploaded_df"])
