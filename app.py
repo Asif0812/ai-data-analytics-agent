@@ -1,3 +1,4 @@
+import html
 import re
 import sqlite3
 import tempfile
@@ -47,11 +48,6 @@ SUPERSTORE_DEMO_PROMPTS = [
     "List top 10 sub-categories with lowest total profit and their total sales",
     "Show monthly sales and profit trend across order dates",
 ]
-
-FORBIDDEN_SQL_RE = re.compile(
-    r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|replace|truncate)\b",
-    re.IGNORECASE,
-)
 
 st.markdown(
     """
@@ -151,88 +147,24 @@ def extract_selected_point(event) -> str | None:
     return None
 
 
-def is_safe_readonly_sql(sql: str) -> bool:
-    cleaned = sql.strip().rstrip(";").strip()
-    if not cleaned or ";" in cleaned:
-        return False
-    if not re.match(r"^(select|with)\b", cleaned, re.IGNORECASE):
-        return False
-    return FORBIDDEN_SQL_RE.search(cleaned) is None
-
-
-def execute_readonly_sqlite(db_path: str, sql: str) -> tuple[pd.DataFrame, str | None]:
-    if not is_safe_readonly_sql(sql):
-        return pd.DataFrame(), "Blocked: Only read-only SELECT/WITH queries are allowed."
-    resolved = Path(db_path).resolve()
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
-    try:
-        df = pd.read_sql_query(sql.strip().rstrip(";"), conn)
-        return df, None
-    except Exception as exc:
-        return pd.DataFrame(), f"SQLite read-only execution error: {exc}"
-    finally:
-        conn.close()
-
-
-def normalize_sql_result(result) -> tuple[pd.DataFrame, str | None]:
-    if isinstance(result, pd.DataFrame):
-        return result, None
-
-    if isinstance(result, tuple):
-        if len(result) == 2 and result[0] is None:
-            msg = str(result[1]) if result[1] else "SQL execution returned no rows."
-            return pd.DataFrame(), msg
-
-        if len(result) >= 2 and isinstance(result[0], bool):
-            ok, payload = result[0], result[1]
-            if isinstance(payload, pd.DataFrame):
-                err = None if ok else (str(result[2]) if len(result) > 2 and result[2] else "Query warning")
-                return payload, err
-            return pd.DataFrame(), (str(payload) if payload else "Query failed")
-
-        if len(result) >= 1 and isinstance(result[0], pd.DataFrame):
-            err = str(result[1]) if len(result) > 1 and result[1] else None
-            return result[0], err
-
-        if len(result) >= 2 and isinstance(result[0], (list, tuple)):
-            rows, cols = result[0], result[1]
-            err = str(result[2]) if len(result) > 2 and result[2] else None
-            try:
-                cols_list = list(cols) if cols is not None else None
-                return pd.DataFrame(rows, columns=cols_list), err
-            except Exception as exc:
-                return pd.DataFrame(), f"Tuple DataFrame conversion failed: {exc}"
-
-        return (
-            pd.DataFrame(),
-            f"Unhandled tuple shape ({len(result)} items): {[type(x).__name__ for x in result]}",
-        )
-
-    return pd.DataFrame(), f"Unexpected SQL return type: {type(result).__name__}"
-
-
 def run_query_for_dashboard(db_path: str, sql: str) -> tuple[pd.DataFrame, str | None]:
-    df, err = normalize_sql_result(execute_safe_sql(db_path, sql))
-    if df.empty and err and "only select" in err.lower() and is_safe_readonly_sql(sql):
-        fallback_df, fallback_err = execute_readonly_sqlite(db_path, sql)
-        if not fallback_df.empty:
-            return fallback_df, None
-        return fallback_df, fallback_err or err
-    return df, err
+    df, err = execute_safe_sql(sql, db_path=db_path)
+    if err:
+        return pd.DataFrame(), err
+    return df, None
 
 
-def dataframe_to_markdown(df: pd.DataFrame, max_rows: int = 15) -> str:
-    if df is None or df.empty:
-        return ""
-    sub = df.head(max_rows).copy()
-    cols = [str(c).replace("|", "\\|") for c in sub.columns]
-    header = "| " + " | ".join(cols) + " |"
-    sep = "| " + " | ".join("---" for _ in cols) + " |"
-    rows = []
-    for _, row in sub.iterrows():
-        vals = [str(v).replace("|", "\\|").replace("\n", " ") for v in row]
-        rows.append("| " + " | ".join(vals) + " |")
-    return "\n".join([header, sep, *rows])
+# Columns that are labels (never add them up) and measures that cannot be summed
+LABEL_WORDS = {"id", "year", "month", "quarter", "week", "day", "code", "zip", "zipcode", "latitude", "longitude"}
+NON_ADDITIVE_WORDS = {"rate", "pct", "percent", "percentage", "ratio", "margin", "avg", "average", "mean", "median", "price"}
+
+
+def name_words(column: str) -> set[str]:
+    return set(re.split(r"[^a-z]+", str(column).lower()))
+
+
+def is_additive(column: str) -> bool:
+    return not (name_words(column) & NON_ADDITIVE_WORDS)
 
 
 def render_question_dashboard(
@@ -246,8 +178,11 @@ def render_question_dashboard(
     if df is None or df.empty:
         return
 
-    num_cols = df.select_dtypes(include="number").columns.tolist()
+    num_cols = [c for c in df.select_dtypes(include="number").columns if not (name_words(c) & LABEL_WORDS)]
+    num_cols.sort(key=lambda c: not is_additive(c))  # summable measures first
     cat_cols = [c for c in df.columns if c not in num_cols]
+    if cat_cols:
+        df = df.astype({c: str for c in cat_cols})
 
     hdr_l, hdr_r = st.columns([4, 1])
     hdr_l.markdown("#### Auto-Generated Question Dashboard")
@@ -267,8 +202,12 @@ def render_question_dashboard(
     kpi_cols[0].metric("Rows", f"{len(df):,}")
     if num_cols:
         primary_col = num_cols[0]
-        kpi_cols[1].metric(f"Total {primary_col}", f"{float(df[primary_col].sum()):,.2f}")
-        kpi_cols[2].metric(f"Avg {primary_col}", f"{float(df[primary_col].mean()):,.2f}")
+        if is_additive(primary_col):
+            kpi_cols[1].metric(f"Total {primary_col}", f"{float(df[primary_col].sum()):,.2f}")
+            kpi_cols[2].metric(f"Avg {primary_col}", f"{float(df[primary_col].mean()):,.2f}")
+        else:
+            kpi_cols[1].metric(f"Max {primary_col}", f"{float(df[primary_col].max()):,.2f}")
+            kpi_cols[2].metric(f"Min {primary_col}", f"{float(df[primary_col].min()):,.2f}")
         if cat_cols:
             top_row = df.sort_values(primary_col, ascending=False).iloc[0]
             kpi_cols[3].metric(f"Top {cat_cols[0]}", str(top_row[cat_cols[0]]))
@@ -282,41 +221,14 @@ def render_question_dashboard(
     c1, c2 = st.columns(2)
     with c1:
         if chart_type == "line" and len(df.columns) >= 2:
-            fig = px.line(
-                df.head(60),
-                x=df.columns[0],
-                y=num_cols[0],
-                markers=True,
-                template="plotly_dark",
-                title=f"{num_cols[0]} Trend",
-            )
-        elif chart_type == "pie" and cat_cols:
-            fig = px.pie(
-                df.head(10),
-                names=cat_cols[0],
-                values=num_cols[0],
-                template="plotly_dark",
-                title=f"{num_cols[0]} Share",
-            )
+            fig = px.line(df.head(60), x=df.columns[0], y=num_cols[0], markers=True, template="plotly_dark", title=f"{num_cols[0]} Trend")
+        elif chart_type == "pie" and cat_cols and is_additive(num_cols[0]):
+            fig = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], template="plotly_dark", title=f"{num_cols[0]} Share")
         elif chart_type == "scatter" and len(num_cols) >= 2:
             hover_col = cat_cols[0] if cat_cols else None
-            fig = px.scatter(
-                df.head(200),
-                x=num_cols[0],
-                y=num_cols[1],
-                hover_name=hover_col,
-                template="plotly_dark",
-                title="Metric Correlation",
-            )
+            fig = px.scatter(df.head(200), x=num_cols[0], y=num_cols[1], hover_name=hover_col, template="plotly_dark", title="Metric Correlation")
         elif cat_cols:
-            fig = px.bar(
-                df.head(15),
-                x=cat_cols[0],
-                y=num_cols[0],
-                color=cat_cols[0],
-                template="plotly_dark",
-                title=f"{num_cols[0]} by {cat_cols[0]}",
-            )
+            fig = px.bar(df.head(15), x=cat_cols[0], y=num_cols[0], color=cat_cols[0], template="plotly_dark", title=f"{num_cols[0]} by {cat_cols[0]}")
         else:
             fig = px.bar(df.head(15), y=num_cols[0], template="plotly_dark", title=num_cols[0])
         st.plotly_chart(style_chart(fig, showlegend=False), use_container_width=True, key=f"{key_prefix}_c1")
@@ -329,25 +241,10 @@ def render_question_dashboard(
                 var_name="metric",
                 value_name="value",
             )
-            fig2 = px.bar(
-                melted,
-                x=cat_cols[0],
-                y="value",
-                color="metric",
-                barmode="group",
-                template="plotly_dark",
-                title="Multi-Metric Comparison",
-            )
+            fig2 = px.bar(melted, x=cat_cols[0], y="value", color="metric", barmode="group", template="plotly_dark", title="Multi-Metric Comparison")
             st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
-        elif cat_cols:
-            fig2 = px.pie(
-                df.head(10),
-                names=cat_cols[0],
-                values=num_cols[0],
-                hole=0.45,
-                template="plotly_dark",
-                title="Contribution Breakdown",
-            )
+        elif cat_cols and is_additive(num_cols[0]):
+            fig2 = px.pie(df.head(10), names=cat_cols[0], values=num_cols[0], hole=0.45, template="plotly_dark", title="Contribution Breakdown")
             st.plotly_chart(style_chart(fig2, showlegend=True), use_container_width=True, key=f"{key_prefix}_c2")
         else:
             st.dataframe(df, use_container_width=True, key=f"{key_prefix}_c2_tbl")
@@ -422,6 +319,18 @@ def render_data_health_audit(df: pd.DataFrame):
     st.dataframe(audit_df, use_container_width=True)
 
 
+def to_markdown_table(df: pd.DataFrame) -> str:
+    def cell(value) -> str:
+        if isinstance(value, float):
+            value = f"{value:,.2f}"
+        return str(value).replace("|", "/").replace("\n", " ")
+
+    rows = [list(df.columns)] + df.astype(object).values.tolist()
+    lines = ["| " + " | ".join(cell(v) for v in row) + " |" for row in rows]
+    lines.insert(1, "|" + " --- |" * len(df.columns))
+    return "\n".join(lines)
+
+
 def build_executive_report(
     summary_lines: list[str],
     alerts: list[str],
@@ -448,7 +357,7 @@ def build_executive_report(
                 lines.append(f"```sql\n{item['sql']}\n```")
             pdf_item = item.get("df")
             if isinstance(pdf_item, pd.DataFrame) and not pdf_item.empty:
-                lines.append(dataframe_to_markdown(pdf_item, max_rows=15))
+                lines.append("\n" + to_markdown_table(pdf_item.head(15)))
 
     lines.extend(["", "## AI Agent Q&A"])
     for m in messages:
@@ -461,15 +370,72 @@ def build_executive_report(
     return "\n".join(lines)
 
 
+def markdown_to_html(text: str) -> str:
+    out, in_code, in_list, in_table = [], False, False, False
+
+    def inline(value: str) -> str:
+        value = html.escape(value, quote=False)
+        value = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", value)
+        return re.sub(r"`([^`]+)`", r"<code>\1</code>", value)
+
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            out.append("</pre>" if in_code else "<pre>")
+            in_code = not in_code
+            continue
+        if in_code:
+            out.append(html.escape(line, quote=False))
+            continue
+        bullet = re.match(r"^([-*]|\d+\.)\s+(.*)", stripped)
+        is_row = stripped.startswith("|") and stripped.endswith("|")
+        if in_list and not bullet:
+            out.append("</ul>")
+            in_list = False
+        if in_table and not is_row:
+            out.append("</table>")
+            in_table = False
+        heading = re.match(r"^(#{1,6})\s+(.*)", stripped)
+        if heading:
+            level = len(heading.group(1))
+            out.append(f"<h{level}>{inline(heading.group(2))}</h{level}>")
+        elif bullet:
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{inline(bullet.group(2))}</li>")
+        elif is_row:
+            if re.fullmatch(r"[|\s:-]+", stripped):
+                continue
+            tag = "td" if in_table else "th"
+            if not in_table:
+                out.append("<table>")
+                in_table = True
+            cells = "".join(f"<{tag}>{inline(c.strip())}</{tag}>" for c in stripped[1:-1].split("|"))
+            out.append(f"<tr>{cells}</tr>")
+        elif stripped:
+            out.append(f"<p>{inline(stripped)}</p>")
+    if in_code:
+        out.append("</pre>")
+    if in_list:
+        out.append("</ul>")
+    if in_table:
+        out.append("</table>")
+    return "\n".join(out)
+
+
 def build_printable_html(markdown_text: str) -> str:
-    escaped = markdown_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Executive Report</title>
 <style>
-body{{font-family:Segoe UI,Arial,sans-serif;background:#0F172A;color:#E2E8F0;padding:32px;line-height:1.5}}
-pre{{white-space:pre-wrap;background:#1E293B;padding:20px;border-radius:10px}}
-@media print{{body{{background:#fff;color:#000}}pre{{background:#f4f4f4;color:#000}}}}
-</style></head><body><pre>{escaped}</pre>
+body{{font-family:Segoe UI,Arial,sans-serif;max-width:900px;margin:auto;padding:32px;line-height:1.5;color:#111}}
+h1,h2,h3{{color:#0F172A}}
+table{{border-collapse:collapse;width:100%;margin:12px 0}}
+th,td{{border:1px solid #ccc;padding:6px 10px;text-align:left}}
+th{{background:#E2E8F0}}
+pre{{white-space:pre-wrap;background:#f4f4f4;padding:14px;border-radius:8px}}
+</style></head><body>
+{markdown_to_html(markdown_text)}
 <script>window.print();</script></body></html>"""
 
 
@@ -480,7 +446,13 @@ def sanitize_table_name(filename: str) -> str:
 
 
 def save_csv_to_sqlite(uploaded_file) -> tuple[str, str, pd.DataFrame]:
-    df_csv = pd.read_csv(uploaded_file)
+    for encoding in ("utf-8-sig", "cp1252", "latin1"):
+        try:
+            uploaded_file.seek(0)
+            df_csv = pd.read_csv(uploaded_file, encoding=encoding)
+            break
+        except UnicodeDecodeError:
+            continue
     df_csv.columns = [str(c).strip().lower().replace(" ", "_") for c in df_csv.columns]
     table_name = sanitize_table_name(uploaded_file.name)
     out_path = Path(tempfile.gettempdir()) / f"custom_{table_name}.db"
@@ -702,21 +674,9 @@ elif page == "Dashboard":
                 seg_df = (
                     fdf.groupby("customer_segment", as_index=False)
                     .agg(sales=("sales", "sum"), profit=("order_profit_per_order", "sum"))
-                    .melt(
-                        id_vars="customer_segment",
-                        value_vars=["sales", "profit"],
-                        var_name="variable",
-                        value_name="value",
-                    )
+                    .melt(id_vars="customer_segment", value_vars=["sales", "profit"], var_name="variable", value_name="value")
                 )
-                fig_seg = px.bar(
-                    seg_df,
-                    x="customer_segment",
-                    y="value",
-                    color="variable",
-                    barmode="group",
-                    template="plotly_dark",
-                )
+                fig_seg = px.bar(seg_df, x="customer_segment", y="value", color="variable", barmode="group", template="plotly_dark")
                 plot_clickable(fig_seg, "seg_chart", showlegend=True)
 
             summary_lines = [
@@ -797,7 +757,7 @@ elif page == "AI SQL Agent":
         prompt = typed_prompt or st.session_state.pop("pending_question", "")
         if prompt:
             if not api_key:
-                st.warning("Please enter your **Gemini API Key** in the sidebar first.")
+                st.warning("Sidebar mein **Gemini API Key** daalo pehle.")
             else:
                 st.session_state["messages"].append({"role": "user", "content": prompt})
                 with st.chat_message("user"):
@@ -824,6 +784,8 @@ elif page == "AI SQL Agent":
                             st.error(f"SQL execution error: {sql_err}")
                         if sql:
                             st.code(sql, language="sql")
+                        if sql and not sql_err and res_df.empty:
+                            st.info("The query ran, but no rows matched.")
                         if not res_df.empty:
                             render_question_dashboard(
                                 res_df,
@@ -854,7 +816,7 @@ elif page == "Custom Report":
     st.title("Pinned Custom Report")
     pinned = st.session_state["pinned_insights"]
     if not pinned:
-        st.info("No insights pinned yet. Click **Pin to Report** on any query dashboard in **AI SQL Agent**.")
+        st.info("Koi insight pin nahi hua hai. **AI SQL Agent** mein kisi bhi query ke dashboard par **Pin to Report** click karo.")
     else:
         top_l, top_r, top_c = st.columns([3, 1, 1])
         report_md = build_executive_report(
@@ -905,10 +867,7 @@ elif page == "Upload CSV":
             st.session_state["custom_filename"] = uploaded.name
             st.session_state["last_uploaded_df"] = df_csv
             st.session_state["cross_filter"] = None
-            st.success(
-                f"Loaded `{uploaded.name}` into table `{tbl_name}`. "
-                "Switch to **Home**, **Dashboard**, or **AI SQL Agent**."
-            )
+            st.success(f"Loaded `{uploaded.name}` into table `{tbl_name}`. Switch to **Home**, **Dashboard**, or **AI SQL Agent**.")
             render_data_health_audit(df_csv)
         elif isinstance(st.session_state.get("last_uploaded_df"), pd.DataFrame):
             render_data_health_audit(st.session_state["last_uploaded_df"])

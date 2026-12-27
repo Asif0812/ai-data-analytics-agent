@@ -5,4 +5,3 @@ google-genai
 pandas
 plotly
 sqlparse
-tabulate
