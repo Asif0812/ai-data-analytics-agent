@@ -1,0 +1,68 @@
+Passed 20 of 20 tested (total questions: 20)
+
+1. PASS | How many orders are there in total?
+SELECT COUNT(DISTINCT "order_id") FROM "shipments"
+
+2. PASS | How many order items are there?
+SELECT COUNT("order_item_id") FROM "shipments"
+
+3. PASS | How many unique customers are there?
+SELECT COUNT(DISTINCT "customer_id") FROM "shipments"
+
+4. PASS | What is the total sales?
+SELECT SUM(sales) FROM shipments
+
+5. PASS | What is the total profit?
+SELECT SUM("order_profit_per_order") FROM "shipments"
+
+6. PASS | What is the overall profit margin percentage?
+SELECT SUM("order_profit_per_order") * 100.0 / SUM("sales") AS "profit_margin_percentage" FROM "shipments"
+
+7. PASS | What is the net revenue after discounts?
+SELECT SUM("order_item_total") FROM "shipments"
+
+8. PASS | What is the average order value by sales?
+SELECT SUM(sales) / COUNT(DISTINCT order_id) AS average_order_value FROM shipments
+
+9. PASS | What is the overall late delivery rate?
+SELECT AVG("late_delivery_risk") * 100 FROM "shipments" WHERE "delivery_status" <> 'Shipping canceled'
+
+10. PASS | Show total sales by market
+SELECT "market", SUM("sales") AS total_sales
+FROM "shipments"
+GROUP BY "market"
+LIMIT 500
+
+11. PASS | Show number of orders by customer segment
+SELECT "customer_segment", COUNT(DISTINCT "order_id") AS order_count FROM "shipments" GROUP BY "customer_segment" LIMIT 500
+
+12. PASS | Show late delivery rate by shipping mode
+SELECT "shipping_mode", AVG("late_delivery_risk") * 100 AS "late_delivery_rate_pct" FROM "shipments" WHERE "delivery_status" <> 'Shipping canceled' GROUP BY "shipping_mode" LIMIT 500
+
+13. PASS | Show late delivery rate by market
+SELECT "market", AVG("late_delivery_risk") * 100 AS "late_delivery_rate_%" FROM "shipments" WHERE "delivery_status" <> 'Shipping canceled' GROUP BY "market" LIMIT 500
+
+14. PASS | Top 5 categories by total profit
+SELECT "category_name", SUM("order_profit_per_order") AS total_profit
+FROM "shipments"
+GROUP BY "category_name"
+ORDER BY total_profit DESC
+LIMIT 5
+
+15. PASS | Top 10 products by sales
+SELECT "product_name", SUM("sales") AS total_sales FROM "shipments" GROUP BY "product_name" ORDER BY total_sales DESC LIMIT 10
+
+16. PASS | Which 5 order countries have the lowest total profit?
+SELECT order_country, SUM(order_profit_per_order) AS total_profit FROM shipments GROUP BY order_country ORDER BY total_profit ASC LIMIT 5
+
+17. PASS | Show total sales by year
+SELECT substr("order_date_(dateorders)", 1, 4) AS year, SUM("sales") AS total_sales FROM shipments GROUP BY year ORDER BY year
+
+18. PASS | Show monthly sales for 2017
+SELECT substr("order_date_(dateorders)", 1, 7) AS month, SUM(sales) AS total_sales FROM shipments WHERE substr("order_date_(dateorders)", 1, 4) = '2017' GROUP BY month ORDER BY month LIMIT 500
+
+19. PASS | How many orders were cancelled shipments?
+SELECT COUNT(DISTINCT order_id) FROM shipments WHERE delivery_status = 'Shipping canceled'
+
+20. PASS | Show profit margin percentage by department
+SELECT "department_name", SUM("order_profit_per_order") * 100.0 / SUM("sales") AS profit_margin_percentage FROM "shipments" GROUP BY "department_name" LIMIT 500

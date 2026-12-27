@@ -1,4 +1,5 @@
 import os
+import re
 from typing import TypedDict
 import pandas as pd
 from langgraph.graph import StateGraph, END
@@ -61,6 +62,7 @@ def _clean_sql(text) -> str:
     if cleaned.startswith("```"):
         lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
         cleaned = "\n".join(lines).strip()
+    cleaned = re.sub(r'"\s*([^"]*?)\s*"', r'"\1"', cleaned)
     return cleaned
 
 
