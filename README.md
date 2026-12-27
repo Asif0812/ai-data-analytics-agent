@@ -1,4 +1,6 @@
 # AI Data Analytics Agent
+
+**Live app:** https://ai-data-analytics-agents.streamlit.app/
  
 A Streamlit app for supply chain analytics. Ask a question in plain English and a LangGraph agent writes a read-only SQL query with Gemini, runs it, explains the result and builds charts. No ML model training.
  
